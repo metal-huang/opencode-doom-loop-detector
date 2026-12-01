@@ -32,7 +32,7 @@ In a scratch project, create `opencode.jsonc`:
 
 ```jsonc
 {
-  "plugin": ["opencode-doom-loop-detector"],
+  "plugins": ["opencode-doom-loop-detector"],
   "provider": {
     "stub": {
       "npm": "@ai-sdk/openai-compatible",
@@ -52,11 +52,16 @@ Create a `README.md` in that project so the `read` calls succeed.
 opencode run "read the file"
 ```
 
-The model will repeat the same `read` call forever. Expected:
+The model will repeat the same `read` call. Inspect the session's synthetic messages, tool results, and permission/log output while it runs. Expected:
 
-- **Signal A**: after six identical outputs, the next emission raises a `doom_loop` permission ask (in headless mode the ask is auto-resolved; the loop is still detected and the permission is evaluated).
-- **Signal C**: if the file does not exist, the fourth identical failure appends the warning "The read tool has failed 4 times in a row with the same error. Stop retrying it unchanged. Inspect the target or ask the user before trying again."
+- **Signal A soft reminder**: the first two identical outputs produce no A reminder. The third completed call admits exactly one synthetic message whose text says the call "has returned byte-identical output 3 times in a row". It is a plugin-generated `system-reminder`, not user text. The synthetic request uses `delivery: "steer"` and `resume: false`, so it can steer at a safe boundary without starting a new execution by itself.
+- **Original output is untouched**: every `read` result still contains only the original `README.md` result. No reminder is prepended to tool content, appended to an error, or used as a fallback when synthetic delivery fails.
+- **Subsequent Signal A permission check**: after six identical accountings, the seventh emission calls `doom_loop` permission evaluation with A's exact unsuffixed resource. Default wildcard agent allow is raised to `ask`; a more-specific agent/session allow or an Always approval for the same project and resource can preserve allow. In headless mode the ask may be auto-resolved by the host, but the permission must still be evaluated.
+- **Structured logs**: successful synthetic delivery logs at info level with `sessionID`, `tool`, `signal`, and `sigHash`; permission checks include the resource. Delivery failure logs a warning with a structured cause. Logs must not contain the reminder body, file content, tool input, or tool output.
+- **Signal C**: if the file does not exist, the fourth identical failure produces a separate synthetic C reminder saying "The read tool has failed 4 times in a row with the same error." The original tool error remains unchanged.
 - The plugin loads without any `failed to load plugin` entry in the opencode log (`~/.local/share/opencode/log/opencode.log`).
+
+For a short-output cycle check, alternate two successful one-line outputs for six calls with different tool inputs. The sixth call should produce one `cycle` synthetic reminder, no `doom_loop` request, and no circuit stop. Repeating only one short receipt or using a non-periodic sequence must not produce the cycle reminder.
 
 ## Notes
 
