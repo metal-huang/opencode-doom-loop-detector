@@ -61,7 +61,7 @@ The model will repeat the same `read` call. Inspect the session's synthetic mess
 - **Signal C**: if the file does not exist, the fourth identical failure produces a separate synthetic C reminder saying "The read tool has failed 4 times in a row with the same error." The original tool error remains unchanged.
 - The plugin loads without any `failed to load plugin` entry in the opencode log (`~/.local/share/opencode/log/opencode.log`).
 
-For a short-output cycle check, alternate two successful one-line outputs for six calls with different tool inputs. The sixth call should produce one `cycle` synthetic reminder, no `doom_loop` request, and no circuit stop. Repeating only one short receipt or using a non-periodic sequence must not produce the cycle reminder.
+For a Signal D short-output cycle check, alternate two successful one-line outputs for six calls with different tool inputs. The sixth call should produce one synthetic reminder with signal `d`, no `doom_loop` request, and no circuit stop. Repeating only one short receipt or using a non-periodic sequence must not produce Signal D.
 
 ## Notes
 

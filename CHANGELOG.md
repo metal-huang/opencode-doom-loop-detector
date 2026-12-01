@@ -1,14 +1,20 @@
 # Changelog
 
+## [0.3.1] - 2026-12-01
+
+### Changed
+
+- Unified the short-output cycle reminder as Signal D, including `d` / `a+d` metadata and log labels. Detection behavior, thresholds, and window bounds are unchanged.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
 
-- Native `session.synthetic` soft reminders with `delivery: "steer"` and `resume: false`. A, B, C, and short-cycle warnings identify the plugin as their source and leave original tool content, output, and errors unchanged.
+- Native `session.synthetic` soft reminders with `delivery: "steer"` and `resume: false`. A, B, C, and Signal D warnings identify the plugin as their source and leave original tool content, output, and errors unchanged.
 - Default `doom_loop: ask` evaluation without changing other actions or relaxing explicit denies. More-specific agent and current-session allow rules are respected.
 - Project-scoped, exact-resource Always approvals in plugin KV. They survive restarts in the same project, remain isolated between projects and between A/B/C/circuit, and are never written for once or reject replies.
-- Soft-only short-output cycle detection for successful observable 0–2 line outputs. A bounded recent hash window recognizes periods 2–16 after three complete cycles; changing inputs cannot hide a cycle, while single repeated receipts and non-periodic outputs do not qualify. It never advances B/C, requests permission, or trips the circuit.
-- Regression coverage for native reminder delivery, permission defaults and persistence, shell description normalization, short-output cycles and their negative cases, legacy history folding, attachment identity, and structured logging.
+- Signal D provides soft-only short-output cycle detection for successful observable 0–2 line outputs. A bounded recent hash window recognizes periods 2–16 after three complete cycles; changing inputs cannot hide a cycle, while single repeated receipts and non-periodic outputs do not qualify. It never advances B/C, requests permission, or trips the circuit.
+- Regression coverage for native reminder delivery, permission defaults and persistence, shell description normalization, Signal D and its negative cases, legacy history folding, attachment identity, and structured logging.
 
 ### Changed
 
@@ -26,7 +32,7 @@
 
 - Host saved allows created before v0.3 may require one fresh confirmation because the public evaluate API cannot distinguish them from the default wildcard allow.
 - The public API provides no channel for synchronizing later host saved-permission revocations into the plugin's own Always KV records; the plugin does not claim to clear those records automatically.
-- A legitimate alternating edit sequence with changing inputs but stable short receipts can trigger the short-cycle reminder. This is a soft-only false-positive boundary, not a hard block or circuit condition.
+- A legitimate alternating edit sequence with changing inputs but stable short receipts can trigger Signal D. This is a soft-only false-positive boundary, not a hard block or circuit condition.
 
 ## [0.2.0] - 2026-11-13
 
