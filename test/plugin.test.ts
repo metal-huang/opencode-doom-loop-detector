@@ -5,10 +5,45 @@ import { DoomLoopDetector } from "../src/detector.js"
 import { Tool } from "@opencode/schema/tool"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { SessionEvent } from "@opencode/schema/session-event"
+import type { Permission } from "@opencode/schema/permission"
+import type { Event } from "@opencode/schema/event"
 
 type BeforeHook = (input: { tool: string; input: unknown; sessionID: string; messageID: string; id: string; agent?: string }) => Effect.Effect<void, Tool.Error>
 type AfterHook = (input: { tool: string; input: unknown; sessionID: string; status: string; result?: { content: unknown; output?: unknown; metadata?: Record<string, unknown> }; error?: Tool.Error }) => Effect.Effect<void>
 type Outcome = () => Effect.Effect<void, Tool.Error>
+type TestEvent =
+  | SessionEvent.Info
+  | Event.Payload<typeof Permission.Event.Asked>
+  | Event.Payload<typeof Permission.Event.Replied>
+
+interface EvaluateEvent {
+  readonly sessionID: string
+  readonly agent?: string
+  readonly action: string
+  readonly resources: ReadonlyArray<string>
+  readonly metadata?: Record<string, unknown>
+  effect: Permission.Effect
+  message?: string
+}
+
+type EvaluateHook = (input: EvaluateEvent) => Effect.Effect<void>
+
+interface AssertCall {
+  readonly action: string
+  readonly resources: ReadonlyArray<string>
+  readonly save?: ReadonlyArray<string>
+  readonly metadata?: Record<string, unknown>
+  readonly agent?: string
+}
+
+interface SyntheticCall {
+  readonly sessionID: string
+  readonly text: string
+  readonly description?: string
+  readonly metadata?: Record<string, unknown>
+  readonly delivery?: string
+  readonly resume?: boolean
+}
 
 interface CapturedLog {
   readonly level: string
@@ -18,14 +53,17 @@ interface CapturedLog {
 interface Harness {
   readonly before: BeforeHook
   readonly after: AfterHook
-  readonly asserted: { resources: ReadonlyArray<string> }[]
+  readonly evaluate: EvaluateHook
+  readonly asserted: AssertCall[]
+  readonly synthetics: SyntheticCall[]
   readonly interrupts: () => number
   readonly setOutcome: (outcome: Outcome) => void
-  readonly publish: (event: SessionEvent.Info) => Effect.Effect<void, Error>
+  readonly publish: (event: TestEvent) => Effect.Effect<void, Error>
   readonly logs: ReadonlyArray<CapturedLog>
 }
 
 const sessionID = "ses_doom_loop"
+const projectID = "prj_doom_loop"
 
 // Local Effect logger: captures structured log arguments without touching the global console and
 // without changing the hook's Exit.
@@ -42,7 +80,7 @@ function makeLogCapture() {
   return { logs, observe }
 }
 
-function makeHistoryCall(id: string, tool: string, input: unknown, out: string): SessionMessage.Info {
+function makeHistoryCall(id: string, tool: string, input: unknown, out: string, warning?: string): SessionMessage.Info {
   return {
     type: "assistant",
     content: [
@@ -50,7 +88,28 @@ function makeHistoryCall(id: string, tool: string, input: unknown, out: string):
         type: "tool",
         id,
         name: tool,
-        state: { status: "completed", input, content: [{ type: "text", text: out }] },
+        state: {
+          status: "completed",
+          input,
+          content: [
+            ...(warning === undefined ? [] : [{ type: "text", text: warning }]),
+            { type: "text", text: out },
+          ],
+        },
+      },
+    ],
+  } as unknown as SessionMessage.Info
+}
+
+function makeHistoryError(id: string, tool: string, input: unknown, message: string): SessionMessage.Info {
+  return {
+    type: "assistant",
+    content: [
+      {
+        type: "tool",
+        id,
+        name: tool,
+        state: { status: "error", input, error: { type: "tool", message } },
       },
     ],
   } as unknown as SessionMessage.Info
@@ -60,21 +119,41 @@ async function run(options?: {
   history?: SessionMessage.Info[]
   cap?: number
   storage?: Map<string, unknown>
-  eventStream?: Stream.Stream<SessionEvent.Info>
+  projectID?: string
+  eventStream?: Stream.Stream<TestEvent>
+  permissions?: Permission.Ruleset
+  sessionPermissions?: Permission.Ruleset
   failContext?: boolean
   failStorage?: boolean
+  failSynthetic?: boolean
+  failAgent?: boolean
+  failSession?: boolean
+  failApprovalWrites?: boolean
 }): Promise<Harness> {
   let beforeHook: BeforeHook | undefined
   let afterHook: AfterHook | undefined
-  const asserted: { resources: ReadonlyArray<string> }[] = []
+  let evaluateHook: EvaluateHook | undefined
+  const asserted: AssertCall[] = []
+  const synthetics: SyntheticCall[] = []
   let interrupts = 0
   let outcome: Outcome = () => Effect.void
-  const queue = Effect.runSync(Queue.unbounded<SessionEvent.Info>())
+  const queue = Effect.runSync(Queue.unbounded<TestEvent>())
   const storage = options?.storage ?? new Map<string, unknown>()
   const scope = Effect.runSync(Scope.make())
   const capture = makeLogCapture()
 
   const ctx = {
+    location: { project: { id: options?.projectID ?? projectID } },
+    agent: {
+      get: () =>
+        options?.failAgent
+          ? Effect.fail(new Error("agent read failed"))
+          : Effect.succeed({
+              data: {
+                permissions: options?.permissions ?? [{ action: "*", resource: "*", effect: "allow" }],
+              },
+            }),
+    },
     tool: {
       hook: (name: string, callback: unknown) => {
         if (name === "execute.before") beforeHook = callback as BeforeHook
@@ -83,12 +162,20 @@ async function run(options?: {
       },
     },
     permission: {
-      assert: (input: { resources: ReadonlyArray<string> }) => {
+      hook: (name: string, callback: unknown) => {
+        if (name === "evaluate") evaluateHook = callback as EvaluateHook
+        return Effect.void
+      },
+      assert: (input: AssertCall) => {
         asserted.push(input)
         return outcome()
       },
     },
     session: {
+      get: () =>
+        options?.failSession
+          ? Effect.fail(new Error("session permission read failed"))
+          : Effect.succeed({ permissions: options?.sessionPermissions }),
       context: () =>
         options?.failContext
           ? Effect.fail(new Error("history read failed"))
@@ -97,11 +184,18 @@ async function run(options?: {
         interrupts++
         return Effect.void
       },
+      synthetic: (input: SyntheticCall) => {
+        synthetics.push(input)
+        return options?.failSynthetic ? Effect.fail(new Error("synthetic delivery failed")) : Effect.succeed({})
+      },
     },
     storage: {
       get: (key: string) =>
         options?.failStorage ? Effect.fail(new Error("storage read failed")) : Effect.succeed(storage.get(key)),
-      set: (key: string, value: unknown) => Effect.sync(() => void storage.set(key, value)),
+      set: (key: string, value: unknown) =>
+        options?.failApprovalWrites && key.startsWith("approval:")
+          ? Effect.fail(new Error("approval write failed"))
+          : Effect.sync(() => void storage.set(key, value)),
       remove: (key: string) =>
         Effect.sync(() => {
           console.log("storage.remove", key)
@@ -114,13 +208,17 @@ async function run(options?: {
   }
 
   await Effect.runPromise(
-    Effect.provideService(makePlugin({ maxTrackedSessions: options?.cap }).effect(ctx as never), Scope.Scope, scope),
+    capture.observe(
+      Effect.provideService(makePlugin({ maxTrackedSessions: options?.cap }).effect(ctx as never), Scope.Scope, scope),
+    ),
   )
 
   return {
     before: (input) => capture.observe(beforeHook!(input)),
     after: (input) => capture.observe(afterHook!(input)),
+    evaluate: (input) => capture.observe(evaluateHook!(input)),
     asserted,
+    synthetics,
     interrupts: () => interrupts,
     setOutcome: (next) => {
       outcome = next
@@ -147,6 +245,45 @@ const errorEvent = (tool: string, input: unknown, id: string, error: Tool.Error,
   error,
 })
 
+const evaluation = (resource: string, overrides?: Partial<EvaluateEvent>): EvaluateEvent => ({
+  sessionID,
+  agent: "build",
+  action: "doom_loop",
+  resources: [resource],
+  effect: "allow",
+  ...overrides,
+})
+
+const permissionAsked = (requestID: string, resources: ReadonlyArray<string>, metadata?: Record<string, unknown>) =>
+  ({
+    id: `evt_${requestID}`,
+    created: 0,
+    type: "permission.asked",
+    data: { id: requestID, sessionID, action: "doom_loop", resources, metadata },
+  }) as unknown as TestEvent
+
+const permissionReplied = (requestID: string, reply: Permission.Reply) =>
+  ({
+    id: `evt_reply_${requestID}`,
+    created: 1,
+    type: "permission.replied",
+    data: { requestID, sessionID, reply },
+  }) as unknown as TestEvent
+
+const settleEvents = () => new Promise((resolve) => setTimeout(resolve, 100))
+
+async function recordReply(
+  h: Harness,
+  requestID: string,
+  resources: ReadonlyArray<string>,
+  reply: Permission.Reply,
+  metadata: Record<string, unknown> | undefined = { source: "opencode-doom-loop-detector" },
+) {
+  await Effect.runPromise(h.publish(permissionAsked(requestID, resources, metadata)))
+  await Effect.runPromise(h.publish(permissionReplied(requestID, reply)))
+  await settleEvents()
+}
+
 async function emit(h: Harness, tool: string, input: unknown, id: string, result: { content: unknown }, ses = sessionID) {
   await Effect.runPromise(Effect.exit(h.before(beforeEvent(tool, input, id, ses))))
   await Effect.runPromise(h.after(completedEvent(tool, input, id, result, ses)))
@@ -163,6 +300,11 @@ describe("doom loop plugin (standalone)", () => {
     await Effect.runPromise(h.before(beforeEvent("shell", input, "g_1")))
     expect(h.asserted).toHaveLength(1)
     expect(h.asserted[0]?.resources[0]).toContain(":repeat")
+    expect(h.asserted[0]).toMatchObject({
+      action: "doom_loop",
+      metadata: { source: "opencode-doom-loop-detector" },
+      save: h.asserted[0]?.resources,
+    })
   })
 
   it("challenges the 7th identical output emission of one signature", async () => {
@@ -175,6 +317,373 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.asserted).toHaveLength(0)
     await Effect.runPromise(Effect.exit(h.before(beforeEvent("grep", input, "a_7"))))
     expect(h.asserted).toHaveLength(1)
+  })
+
+  describe("soft warning delivery", () => {
+    it("sends A's third identical-output warning through synthetic without changing tool content", async () => {
+      const h = await run()
+      const first = { command: "git status", description: "Check the working tree" }
+      const second = { command: "git status", description: "Inspect repository state" }
+      const out = "working tree clean"
+      await emit(h, "shell", first, "soft_a_1", text(out))
+      await emit(h, "shell", second, "soft_a_2", text(out))
+      expect(h.synthetics).toHaveLength(0)
+
+      const event = completedEvent("shell", first, "soft_a_3", text(out))
+      await Effect.runPromise(h.before(beforeEvent("shell", first, "soft_a_3")))
+      await Effect.runPromise(h.after(event))
+
+      expect(event.result).toEqual(text(out))
+      expect(h.synthetics).toHaveLength(1)
+      const synthetic = h.synthetics[0]!
+      expect(synthetic).toMatchObject({
+        sessionID,
+        description: "Doom-loop detector warning: signal a",
+        metadata: { source: "opencode-doom-loop-detector", signal: "a" },
+        delivery: "steer",
+        resume: false,
+      })
+      expect(synthetic.text).toContain("automated warning from the opencode-doom-loop-detector plugin, not a user message")
+      expect(synthetic.text).toContain("byte-identical output 3 times")
+
+      await emit(h, "shell", { ...second, command: "git diff" }, "soft_a_4", text(out))
+      expect(h.synthetics).toHaveLength(1)
+
+      const sig = DoomLoopDetector.signature("shell", first)
+      const delivered = h.logs.find((log) => log.message[0] === "doom loop synthetic warning delivered")
+      expect(delivered?.level).toBe("Info")
+      expect(delivered?.message[1]).toEqual({ sessionID, tool: "shell", signal: "a", sigHash: sig })
+      expect(JSON.stringify(h.logs)).not.toContain(out)
+      expect(JSON.stringify(h.logs)).not.toContain("byte-identical")
+      expect(JSON.stringify(h.logs)).not.toContain("Inspect repository state")
+    })
+
+    it("labels B synthetic warnings independently of A's threshold", async () => {
+      const h = await run()
+      await emit(h, "shell", { command: "seed" }, "soft_b_seed", text("l1\nl2\nl3\nbuild 0.01s"))
+      const input = { command: "probe" }
+      for (let i = 1; i <= 3; i++) {
+        await emit(h, "shell", input, `soft_b_${i}`, text(`l1\nl2\nl3\nbuild 0.0${i + 1}s`))
+      }
+      expect(h.synthetics).toHaveLength(1)
+      expect(h.synthetics[0]).toMatchObject({
+        description: "Doom-loop detector warning: signal b",
+        metadata: { source: "opencode-doom-loop-detector", signal: "b" },
+        delivery: "steer",
+        resume: false,
+      })
+      expect(h.synthetics[0]?.text).toContain("produced no new information")
+    })
+
+    it("sends C's fourth equivalent-failure warning through synthetic without changing the error", async () => {
+      const h = await run()
+      const input = { filePath: "a.ts", oldString: "missing" }
+      const message = "String not found in document"
+      let event: ReturnType<typeof errorEvent> | undefined
+      for (let i = 1; i <= 4; i++) {
+        event = errorEvent("edit", input, `soft_c_${i}`, new Tool.Error({ message }))
+        await Effect.runPromise(h.after(event))
+      }
+      expect(event?.error.message).toBe(message)
+      expect(h.synthetics).toHaveLength(1)
+      expect(h.synthetics[0]).toMatchObject({
+        description: "Doom-loop detector warning: signal c",
+        metadata: { source: "opencode-doom-loop-detector", signal: "c" },
+        delivery: "steer",
+        resume: false,
+      })
+      expect(h.synthetics[0]?.text).toContain("failed 4 times in a row with the same error")
+      expect(h.synthetics[0]?.text).not.toContain(message)
+      const delivered = h.logs.find((log) => log.message[0] === "doom loop synthetic warning delivered")
+      expect(delivered?.level).toBe("Info")
+      expect(delivered?.message[1]).toMatchObject({ sessionID, tool: "edit", signal: "c" })
+      expect(JSON.stringify(h.logs)).not.toContain(message)
+    })
+
+    it("warns on synthetic delivery failure without failing the hook or modifying the result", async () => {
+      const h = await run({ failSynthetic: true })
+      const input = { pattern: "delivery-secret", description: "private input" }
+      const out = "private tool output"
+      await emit(h, "grep", input, "soft_fail_1", text(out))
+      await emit(h, "grep", input, "soft_fail_2", text(out))
+      const event = completedEvent("grep", input, "soft_fail_3", text(out))
+      await Effect.runPromise(h.before(beforeEvent("grep", input, "soft_fail_3")))
+      const exit = await Effect.runPromise(Effect.exit(h.after(event)))
+
+      expect(Exit.isSuccess(exit)).toBe(true)
+      expect(event.result).toEqual(text(out))
+      expect(h.synthetics).toHaveLength(1)
+      const failed = h.logs.find((log) => log.message[0] === "doom loop synthetic warning delivery failed")
+      expect(failed?.level).toBe("Warn")
+      expect(failed?.message[1]).toMatchObject({
+        sessionID,
+        tool: "grep",
+        signal: "a",
+        sigHash: DoomLoopDetector.signature("grep", input),
+      })
+      expect((failed?.message[1] as Record<string, unknown>).cause).toContain("synthetic delivery failed")
+      expect(h.logs.some((log) => log.message[0] === "doom loop synthetic warning delivered")).toBe(false)
+      expect(JSON.stringify(h.logs)).not.toContain("byte-identical")
+      expect(JSON.stringify(h.logs)).not.toContain("delivery-secret")
+      expect(JSON.stringify(h.logs)).not.toContain(out)
+    })
+
+    it("emits exactly one synthetic cycle warning at six alternating short outputs and stays soft-only through 16", async () => {
+      const h = await run()
+      for (let i = 1; i <= 16; i++) {
+        const input = { command: `cycle-command-${i}`, description: `changing description ${i}` }
+        const output = i % 2 === 1 ? "cycle-alpha" : "cycle-beta\nsecond line"
+        const result = text(output)
+        const event = completedEvent("shell", input, `cycle_${i}`, result)
+        const before = await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, `cycle_${i}`))))
+        expect(Exit.isSuccess(before)).toBe(true)
+        await Effect.runPromise(h.after(event))
+        expect(event.result).toEqual(result)
+        expect(h.synthetics).toHaveLength(i >= 6 ? 1 : 0)
+      }
+      expect(h.asserted).toHaveLength(0)
+      expect(h.synthetics[0]).toMatchObject({
+        description: "Doom-loop detector warning: signal cycle",
+        metadata: { source: "opencode-doom-loop-detector", signal: "cycle" },
+        delivery: "steer",
+        resume: false,
+      })
+      expect(h.synthetics[0]?.text).toContain("stable alternating/cycle pattern")
+      const delivered = h.logs.find((log) => log.message[0] === "doom loop synthetic warning delivered")
+      expect(delivered?.level).toBe("Info")
+      expect(delivered?.message[1]).toMatchObject({ sessionID, tool: "shell", signal: "cycle" })
+      expect(JSON.stringify(h.logs)).not.toContain("cycle-alpha")
+      expect(JSON.stringify(h.logs)).not.toContain("cycle-command")
+    })
+
+    it("clears cycle progress on real user, compaction, and file-change events", async () => {
+      const events = [
+        [
+          "user",
+          {
+            type: "session.inbox.enqueued",
+            data: { sessionID, item: { type: "user", payload: { text: "continue" }, delivery: "queue" } },
+          } as unknown as TestEvent,
+        ],
+        ["compaction", { type: "session.compaction.ended", data: { sessionID } } as unknown as TestEvent],
+        ["files", { type: "session.step.ended", data: { sessionID, files: ["a.ts"] } } as unknown as TestEvent],
+      ] as const
+      for (const [name, resetEvent] of events) {
+        const h = await run()
+        for (let i = 1; i <= 5; i++) {
+          await emit(
+            h,
+            "shell",
+            { command: `${name}-seed-${i}` },
+            `${name}_cycle_seed_${i}`,
+            text(i % 2 === 1 ? "a" : "b"),
+          )
+        }
+        await Effect.runPromise(h.publish(resetEvent))
+        await settleEvents()
+        for (let i = 1; i <= 6; i++) {
+          await emit(
+            h,
+            "shell",
+            { command: `${name}-after-${i}` },
+            `${name}_cycle_after_${i}`,
+            text(i % 2 === 1 ? "b" : "a"),
+          )
+          expect(h.synthetics, name).toHaveLength(i === 6 ? 1 : 0)
+        }
+        expect(h.synthetics[0]?.metadata, name).toMatchObject({ signal: "cycle" })
+      }
+    })
+  })
+
+  describe("permission defaults and saved approvals", () => {
+    it("raises default wildcard allow to ask only for doom_loop", async () => {
+      const h = await run()
+      const doom = evaluation("shell:abc")
+      await Effect.runPromise(h.evaluate(doom))
+      expect(doom.effect).toBe("ask")
+
+      const other = evaluation("src/a.ts", { action: "read" })
+      await Effect.runPromise(h.evaluate(other))
+      expect(other.effect).toBe("allow")
+    })
+
+    it("preserves effective agent-specific doom_loop allows with wildcard resources", async () => {
+      const h = await run({
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "doom_loop", resource: "shell:*", effect: "allow" },
+        ],
+      })
+      const allowed = evaluation("shell:abc")
+      await Effect.runPromise(h.evaluate(allowed))
+      expect(allowed.effect).toBe("allow")
+
+      const notCovered = evaluation("grep:def")
+      await Effect.runPromise(h.evaluate(notCovered))
+      expect(notCovered.effect).toBe("ask")
+
+      const overridden = await run({
+        permissions: [
+          { action: "doom_loop", resource: "shell:*", effect: "allow" },
+          { action: "*", resource: "*", effect: "allow" },
+        ],
+      })
+      const event = evaluation("shell:abc")
+      await Effect.runPromise(overridden.evaluate(event))
+      expect(event.effect).toBe("ask")
+    })
+
+    it("respects explicit session doom_loop allows after agent rules", async () => {
+      const h = await run({
+        sessionPermissions: [{ action: "doom_loop", resource: "shell:*", effect: "allow" }],
+      })
+      const allowed = evaluation("shell:session_allow")
+      await Effect.runPromise(h.evaluate(allowed))
+      expect(allowed.effect).toBe("allow")
+
+      const notCovered = evaluation("grep:session_allow")
+      await Effect.runPromise(h.evaluate(notCovered))
+      expect(notCovered.effect).toBe("ask")
+    })
+
+    it("never relaxes an explicit deny", async () => {
+      const h = await run()
+      const denied = evaluation("shell:abc", { effect: "deny" })
+      await Effect.runPromise(h.evaluate(denied))
+      expect(denied.effect).toBe("deny")
+    })
+
+    it("does not persist once or reject replies", async () => {
+      const storage = new Map<string, unknown>()
+      const h = await run({ storage })
+      const resources = ["shell:once", "shell:reject"]
+      for (let i = 0; i < resources.length; i++) {
+        await recordReply(h, `not_saved_${i}`, [resources[i]!], i === 0 ? "once" : "reject")
+      }
+      expect([...storage.keys()].filter((key) => key.startsWith("approval:"))).toEqual([])
+      for (const resource of resources) {
+        const event = evaluation(resource)
+        await Effect.runPromise(h.evaluate(event))
+        expect(event.effect).toBe("ask")
+      }
+    })
+
+    it("keeps an always approval across a plugin restart", async () => {
+      const storage = new Map<string, unknown>()
+      const resource = "shell:persisted"
+      const first = await run({ storage })
+      await recordReply(first, "persisted_request", [resource], "always")
+      expect(storage.get(`approval:${projectID}:${resource}`)).toBe(true)
+
+      const restarted = await run({ storage })
+      const event = evaluation(resource)
+      await Effect.runPromise(restarted.evaluate(event))
+      expect(event.effect).toBe("allow")
+    })
+
+    it("does not share always approvals between projects", async () => {
+      const storage = new Map<string, unknown>()
+      const resource = "shell:project_scoped"
+      const first = await run({ storage, projectID: "prj_first" })
+      await recordReply(first, "project_scoped_request", [resource], "always")
+      expect(storage.get(`approval:prj_first:${resource}`)).toBe(true)
+
+      const other = await run({ storage, projectID: "prj_other" })
+      const otherEvent = evaluation(resource)
+      await Effect.runPromise(other.evaluate(otherEvent))
+      expect(otherEvent.effect).toBe("ask")
+      expect(storage.has(`approval:prj_other:${resource}`)).toBe(false)
+
+      const sameProject = await run({ storage, projectID: "prj_first" })
+      const sameProjectEvent = evaluation(resource)
+      await Effect.runPromise(sameProject.evaluate(sameProjectEvent))
+      expect(sameProjectEvent.effect).toBe("allow")
+    })
+
+    it("isolates always approvals for A, B, C, and circuit resources", async () => {
+      const sig = "0123456789abcdef"
+      const resources = [`shell:${sig}`, `shell:${sig}:b`, `shell:${sig}:c`, `shell:${sig}:circuit`]
+      for (let approvedIndex = 0; approvedIndex < resources.length; approvedIndex++) {
+        const h = await run()
+        await recordReply(h, `signal_always_${approvedIndex}`, [resources[approvedIndex]!], "always")
+        for (let resourceIndex = 0; resourceIndex < resources.length; resourceIndex++) {
+          const event = evaluation(resources[resourceIndex]!)
+          await Effect.runPromise(h.evaluate(event))
+          expect(event.effect).toBe(resourceIndex === approvedIndex ? "allow" : "ask")
+        }
+      }
+    })
+
+    it("does not record always replies for requests from other sources", async () => {
+      const storage = new Map<string, unknown>()
+      const h = await run({ storage })
+      const resources = ["shell:other", "shell:unmarked"]
+      await recordReply(h, "other_source", [resources[0]!], "always", { source: "another-plugin" })
+      await recordReply(h, "unmarked_source", [resources[1]!], "always", {})
+      expect([...storage.keys()].filter((key) => key.startsWith("approval:"))).toEqual([])
+      for (const resource of resources) {
+        const event = evaluation(resource)
+        await Effect.runPromise(h.evaluate(event))
+        expect(event.effect).toBe("ask")
+      }
+    })
+
+    it("fails safe with a warning when an approval KV read fails", async () => {
+      const h = await run({ failStorage: true })
+      const event = evaluation("shell:read_failure")
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+      const warning = h.logs.find((log) => log.message[0] === "doom loop approval read failed; treating resource as unapproved")
+      expect(warning?.level).toBe("Warn")
+    })
+
+    it("fails safe with a warning when an always approval cannot be written", async () => {
+      const h = await run({ failApprovalWrites: true })
+      const resource = "shell:write_failure"
+      await recordReply(h, "write_failure_request", [resource], "always")
+      const warning = h.logs.find((log) => log.message[0] === "doom loop event handling failed")
+      expect(warning?.level).toBe("Warn")
+
+      const event = evaluation(resource)
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+    })
+
+    it("fails safe with a warning when the permission event stream fails", async () => {
+      const h = await run({ eventStream: Stream.fail(new Error("permission event stream failed")) })
+      await settleEvents()
+      const warning = h.logs.find((log) => log.message[0] === "doom loop event stream failed; event handling stopped")
+      expect(warning?.level).toBe("Warn")
+
+      await Effect.runPromise(h.publish(permissionAsked("after_stream_failure", ["shell:untracked"])))
+      await Effect.runPromise(h.publish(permissionReplied("after_stream_failure", "always")))
+      const event = evaluation("shell:untracked")
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+    })
+
+    it("fails safe with a warning when agent permissions cannot be read", async () => {
+      const h = await run({ failAgent: true })
+      const event = evaluation("shell:agent_failure")
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+      const warning = h.logs.find(
+        (log) => log.message[0] === "doom loop agent permission read failed; treating resources as unapproved",
+      )
+      expect(warning?.level).toBe("Warn")
+    })
+
+    it("fails safe with a warning when session permissions cannot be read", async () => {
+      const h = await run({ failSession: true })
+      const event = evaluation("shell:session_failure")
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+      const warning = h.logs.find(
+        (log) => log.message[0] === "doom loop session permission read failed; treating resources as unapproved",
+      )
+      expect(warning?.level).toBe("Warn")
+    })
   })
 
   it("resets B and lets the run continue when the circuit ask is allowed", async () => {
@@ -190,6 +699,7 @@ describe("doom loop plugin (standalone)", () => {
     // The breaker owns its saved resource: allowing B must not exempt the same signature's circuit.
     const sig = DoomLoopDetector.signature("shell", input)
     expect(h.asserted[0]?.resources).toEqual([`shell:${sig}:circuit`])
+    expect(h.asserted[0]?.metadata).toEqual({ source: "opencode-doom-loop-detector" })
     const check = h.logs.find((log) => log.message[0] === "doom loop permission check")
     expect(check?.level).toBe("Info")
     expect(check?.message[1]).toMatchObject({ sessionID, tool: "shell", signal: "circuit" })
@@ -274,10 +784,80 @@ describe("doom loop plugin (standalone)", () => {
     for (let i = 1; i <= 6; i++) {
       await emit(h, "shell", input, `u_${i}`, text(out))
     }
+    const failureInput = { filePath: "a.ts", oldString: "missing" }
+    for (let i = 1; i <= 6; i++) {
+      await Effect.runPromise(
+        h.after(errorEvent("edit", failureInput, `u_error_${i}`, new Tool.Error({ message: "String not found" }))),
+      )
+    }
     deferred.resolve()
     await new Promise((resolve) => setTimeout(resolve, 200))
     const exit = await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "u_7"))))
     expect(Exit.isSuccess(exit)).toBe(true)
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", failureInput, "u_error_7"))))
+    expect(h.asserted).toHaveLength(0)
+  })
+
+  it("does not reset A or C when a synthetic inbox message is enqueued", async () => {
+    const deferred = Promise.withResolvers<void>()
+    const syntheticEvent = {
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID,
+        item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+      },
+    }
+    const h = await run({
+      eventStream: Stream.fromEffect(Effect.promise(() => deferred.promise)).pipe(
+        Stream.map(() => syntheticEvent),
+        Stream.concat(Stream.never),
+      ) as never,
+    })
+    const input = { command: "git status" }
+    const out = "on branch main\nnothing to commit\nworking tree clean"
+    for (let i = 1; i <= 6; i++) await emit(h, "shell", input, `synthetic_${i}`, text(out))
+    const failureInput = { filePath: "a.ts", oldString: "missing" }
+    for (let i = 1; i <= 6; i++) {
+      await Effect.runPromise(
+        h.after(errorEvent("edit", failureInput, `synthetic_error_${i}`, new Tool.Error({ message: "String not found" }))),
+      )
+    }
+
+    deferred.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "synthetic_7"))))
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", failureInput, "synthetic_error_7"))))
+    expect(h.asserted).toHaveLength(2)
+    expect(h.asserted[0]?.resources).toEqual([`shell:${DoomLoopDetector.signature("shell", input)}`])
+    expect(h.asserted[1]?.resources).toEqual([`edit:${DoomLoopDetector.signature("edit", failureInput)}:c`])
+  })
+
+  it("does not re-arm a sticky circuit when a synthetic inbox message is enqueued", async () => {
+    const deferred = Promise.withResolvers<void>()
+    const syntheticEvent = {
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID,
+        item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+      },
+    }
+    const storage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
+    const h = await run({
+      storage,
+      eventStream: Stream.fromEffect(Effect.promise(() => deferred.promise)).pipe(
+        Stream.map(() => syntheticEvent),
+        Stream.concat(Stream.never),
+      ) as never,
+    })
+    const input = { command: "git status" }
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "sticky_synthetic_1"))))
+    expect(h.interrupts()).toBe(1)
+
+    deferred.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "sticky_synthetic_2"))))
+    expect(h.interrupts()).toBe(2)
+    expect(storage.get(`circuit:${sessionID}`)).toBe(true)
     expect(h.asserted).toHaveLength(0)
   })
 
@@ -288,6 +868,88 @@ describe("doom loop plugin (standalone)", () => {
     const h = await run({ history })
     await Effect.runPromise(Effect.exit(h.before(beforeEvent("grep", input, "a_7"))))
     expect(h.asserted).toHaveLength(1)
+  })
+
+  it("still folds legacy combined A+B warnings without counting them as tool output", async () => {
+    const input = { pattern: "TODO", path: "src" }
+    const out = "src/a.ts:1:TODO\nsrc/b.ts:2:TODO\nsrc/c.ts:3:TODO"
+    const combined = `${DoomLoopDetector.copy.warnA("grep", 3)}\n\n${DoomLoopDetector.copy.warnB3}`
+    const history = Array.from({ length: 6 }, (_, i) =>
+      makeHistoryCall(`fold_combined_${i}`, "grep", input, out, i === 2 ? combined : undefined),
+    )
+    const h = await run({ history })
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("grep", input, "fold_combined_7"))))
+    expect(h.asserted).toHaveLength(1)
+  })
+
+  it("folds five short-cycle outputs so the sixth live call warns", async () => {
+    const history = Array.from({ length: 5 }, (_, i) =>
+      makeHistoryCall(
+        `fold_cycle_partial_${i}`,
+        "shell",
+        { command: `fold-cycle-${i}` },
+        i % 2 === 0 ? "alpha" : "beta",
+      ),
+    )
+    const h = await run({ history })
+    const input = { command: "fold-cycle-live" }
+    const result = text("beta")
+    const event = completedEvent("shell", input, "fold_cycle_partial_6", result)
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "fold_cycle_partial_6"))))
+    await Effect.runPromise(h.after(event))
+    expect(event.result).toEqual(result)
+    expect(h.synthetics).toHaveLength(1)
+    expect(h.synthetics[0]?.metadata).toMatchObject({ signal: "cycle" })
+  })
+
+  it("folds an already alerted short cycle without producing an unexpected repeat", async () => {
+    const history = Array.from({ length: 6 }, (_, i) =>
+      makeHistoryCall(
+        `fold_cycle_complete_${i}`,
+        "shell",
+        { command: `fold-complete-${i}` },
+        i % 2 === 0 ? "alpha" : "beta",
+      ),
+    )
+    const h = await run({ history })
+    const input = { command: "fold-complete-live" }
+    await Effect.runPromise(
+      Effect.exit(h.before(beforeEvent("shell", input, "fold_cycle_complete_7"))),
+    )
+    await Effect.runPromise(h.after(completedEvent("shell", input, "fold_cycle_complete_7", text("alpha"))))
+    expect(h.synthetics).toHaveLength(0)
+    expect(h.asserted).toHaveLength(0)
+  })
+
+  it("still folds legacy A=3 warnings persisted in tool content", async () => {
+    const input = { pattern: "TODO", path: "src" }
+    const out = "src/a.ts:1:TODO\nsrc/b.ts:2:TODO\nsrc/c.ts:3:TODO"
+    const history = Array.from({ length: 6 }, (_, i) =>
+      makeHistoryCall(`fold_legacy_${i}`, "grep", input, out, i === 2 ? DoomLoopDetector.copy.warnA("grep", 3) : undefined),
+    )
+    const h = await run({ history })
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("grep", input, "fold_legacy_7"))))
+    expect(h.asserted).toHaveLength(1)
+    const sig = DoomLoopDetector.signature("grep", input)
+    expect(h.asserted[0]?.resources).toEqual([`grep:${sig}`])
+  })
+
+  it("still folds legacy C warnings appended to persisted tool errors", async () => {
+    const input = { filePath: "a.ts", oldString: "missing" }
+    const message = "String not found in document"
+    const history = Array.from({ length: 6 }, (_, i) =>
+      makeHistoryError(
+        `fold_error_${i}`,
+        "edit",
+        input,
+        `${message}${i === 3 ? DoomLoopDetector.injectedFailureSuffix("edit") : ""}`,
+      ),
+    )
+    const h = await run({ history })
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", input, "fold_error_7"))))
+    expect(h.asserted).toHaveLength(1)
+    const sig = DoomLoopDetector.signature("edit", input)
+    expect(h.asserted[0]?.resources).toEqual([`edit:${sig}:c`])
   })
 
   it("evicts the least recently touched session past the cap and re-folds it from history", async () => {
@@ -362,7 +1024,7 @@ describe("doom loop plugin (standalone)", () => {
         },
       ])
       expect(levelOf(h, "doom loop permission check")).toBe("Info")
-      // Pass calls and soft warnings are not logged; no command text is either.
+      // Pass calls are not logged; no command text is either.
       expect(h.logs).toHaveLength(2)
       expect(JSON.stringify(h.logs)).not.toContain("super-secret-value")
       expect(JSON.stringify(h.logs)).not.toContain("deploy --token")

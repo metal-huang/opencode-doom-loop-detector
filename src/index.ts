@@ -1,6 +1,8 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import type { Session } from "@opencode/schema/session"
 import type { SessionEvent } from "@opencode/schema/session-event"
+import type { Permission } from "@opencode/schema/permission"
+import type { Event } from "@opencode/schema/event"
 import { Cause, Effect, Exit, Option, Scope, Stream } from "effect"
 import { Tool } from "@opencode/schema/tool"
 import { DoomLoopDetector } from "./detector.js"
@@ -28,12 +30,36 @@ type Tracked =
   | SessionEvent.Execution.Succeeded
   | SessionEvent.Execution.Failed
   | SessionEvent.Execution.Interrupted
+  | Event.Payload<typeof Permission.Event.Asked>
+  | Event.Payload<typeof Permission.Event.Replied>
 
 interface Entry {
   state: DoomLoopDetector.SessionState
 }
 
 const circuitKey = (sessionID: Session.ID) => `circuit:${sessionID}`
+const approvalKey = (projectID: string, resource: string) => `approval:${projectID}:${resource}`
+const permissionMetadata = { source: "opencode-doom-loop-detector" } as const
+
+const wildcardMatch = (input: string, pattern: string) => {
+  const normalized = input.replaceAll("\\", "/")
+  const escaped = pattern
+    .replaceAll("\\", "/")
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".")
+  const suffix = escaped.endsWith(" .*") ? `${escaped.slice(0, -3)}( .*)?` : escaped
+  return new RegExp(`^${suffix}$`, process.platform === "win32" ? "si" : "s").test(normalized)
+}
+
+// Match the host's last-matching-rule precedence, but do not treat its default */* allow as an
+// intentional doom_loop exemption.
+const explicitlyAllowed = (rules: Permission.Ruleset | undefined, resource: string) => {
+  const rule = [...(rules ?? [])]
+    .reverse()
+    .find((rule) => wildcardMatch("doom_loop", rule.action) && wildcardMatch(resource, rule.resource))
+  return rule?.effect === "allow" && (rule.action !== "*" || rule.resource !== "*")
+}
 
 const tagOf = (value: unknown): string | undefined =>
   typeof value === "object" && value !== null && "_tag" in value
@@ -61,6 +87,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
     effect: Effect.fn(function* (ctx) {
     const scope = yield* Scope.Scope
     const sessions = new Map<Session.ID, Promise<Entry>>()
+    const requests = new Map<Permission.ID, { sessionID: Session.ID; resources: ReadonlyArray<string> }>()
 
     const folded = (sessionID: Session.ID): Promise<Entry> =>
       Effect.runPromise(
@@ -119,6 +146,78 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
         )
     }
 
+    const deliverWarning = (input: {
+      sessionID: Session.ID
+      tool: string
+      sigHash: string
+      warning: string
+    }) => {
+      const signal = DoomLoopDetector.warningSignal(input.tool, input.warning)
+      const fields = { sessionID: input.sessionID, tool: input.tool, signal, sigHash: input.sigHash }
+      return ctx.session
+        .synthetic({
+          sessionID: input.sessionID,
+          text: `<system-reminder>\nThis is an automated warning from the opencode-doom-loop-detector plugin, not a user message.\n\n${input.warning}\n</system-reminder>`,
+          description: `Doom-loop detector warning: signal ${signal}`,
+          metadata: { source: permissionMetadata.source, signal },
+          delivery: "steer",
+          resume: false,
+        })
+        .pipe(
+          Effect.tap(() => Effect.logInfo("doom loop synthetic warning delivered", fields)),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("doom loop synthetic warning delivery failed", {
+              ...fields,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        )
+    }
+
+    yield* ctx.permission.hook("evaluate", (event) =>
+      Effect.gen(function* () {
+        // The host settles explicit denies before evaluate. Other actions and non-allow effects pass through.
+        if (event.action !== "doom_loop" || event.effect !== "allow") return
+        const agentPermissions =
+          event.agent === undefined
+            ? undefined
+            : yield* ctx.agent.get({ agentID: event.agent }).pipe(
+                Effect.map((result) => result.data.permissions),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("doom loop agent permission read failed; treating resources as unapproved", {
+                    sessionID: event.sessionID,
+                    cause: Cause.pretty(cause),
+                  }).pipe(Effect.as(undefined)),
+                ),
+              )
+        const sessionPermissions = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
+          Effect.map((session) => session.permissions),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("doom loop session permission read failed; treating resources as unapproved", {
+              sessionID: event.sessionID,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(undefined)),
+          ),
+        )
+        const permissions = [...(agentPermissions ?? []), ...(sessionPermissions ?? [])]
+        const uncovered = event.resources.filter((resource) => !explicitlyAllowed(permissions, resource))
+        if (uncovered.length === 0) return
+        const approved = yield* Effect.forEach(uncovered, (resource) =>
+          ctx.storage.get(approvalKey(ctx.location.project.id, resource)).pipe(
+            Effect.map((value) => value === true),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("doom loop approval read failed; treating resource as unapproved", {
+                sessionID: event.sessionID,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as(false)),
+            ),
+          ),
+        )
+        if (approved.every(Boolean)) return
+        event.effect = "ask"
+      }),
+    )
+
     yield* ctx.tool.hook("execute.before", (event) =>
       Effect.gen(function* () {
         // The outer Code Mode tool is built per snapshot and re-enters with real tool names; its
@@ -158,6 +257,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
               action: "doom_loop",
               resources: [resource],
               save: [resource],
+              metadata: permissionMetadata,
               source: { type: "tool", messageID: event.messageID, id: event.id },
             }),
           )
@@ -217,6 +317,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
             action: "doom_loop",
             resources: [resource],
             save: [resource],
+            metadata: permissionMetadata,
             source: { type: "tool", messageID: event.messageID, id: event.id },
           })
           .pipe(
@@ -250,8 +351,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
         const sigHash = DoomLoopDetector.signature(event.tool, event.input)
         if (event.status === "error") {
           // Failure events feed signal C only — they never enter A/B, or a run of failures with
-          // distinct messages would count as identical empty outputs. The warning lands on the
-          // error message because a failed call has no result content.
+          // distinct messages would count as identical empty outputs.
           // Deviation from ⑦, declared: error events carry no metadata, so a background shell's
           // launch failure cannot be distinguished and is counted into C. Deliberately conservative
           // direction (detect more; C still only ever asks, never hard-blocks silently).
@@ -261,12 +361,13 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
             errorText: event.error.message,
             validation: event.error.message.startsWith(DoomLoopDetector.VALIDATION_PREFIX),
           })
-          if (warning !== undefined) event.error.message = `${event.error.message}\n\n${warning}`
+          if (warning !== undefined)
+            yield* deliverWarning({ sessionID: event.sessionID, tool: event.tool, sigHash, warning })
           return
         }
         // Unobserved layer (background shell — registered under the name "shell"; question):
-        // A/B/C abstain — the receipt text is fixed, so counting it would false-positive signal A
-        // immediately.
+        // A/B/C and cycle detection do not count it — the receipt text is fixed, so counting it
+        // would false-positive signal A immediately.
         const unobserved =
           event.tool === "question" ||
           (event.tool === "shell" && event.result.metadata !== undefined && event.result.metadata.status === "running")
@@ -274,21 +375,10 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
           DoomLoopDetector.recordUnobserved(current.state, sigHash)
           return
         }
-        // Hash and account before touching content so our own text never feeds back in.
         const text = DoomLoopDetector.outputText(event.result.content, event.result.output)
         const warning = DoomLoopDetector.recordCompleted(current.state, { tool: event.tool, sigHash, text })
         if (warning === undefined) return
-        // Prepend rather than append: the runner's ToolOutput.truncate keeps the head of oversized
-        // outputs (tool-output.ts), so a tail warning would be cut exactly on the huge outputs of
-        // looping MCP-style tools.
-        const existing = event.result.content
-        event.result = {
-          ...event.result,
-          content: [
-            { type: "text" as const, text: warning },
-            ...(typeof existing === "string" ? [{ type: "text" as const, text: existing }] : (existing ?? [])),
-          ],
-        }
+        yield* deliverWarning({ sessionID: event.sessionID, tool: event.tool, sigHash, warning })
       }),
     )
 
@@ -301,13 +391,35 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
           event.type === "session.compaction.ended" ||
           event.type === "session.execution.succeeded" ||
           event.type === "session.execution.failed" ||
-          event.type === "session.execution.interrupted",
+          event.type === "session.execution.interrupted" ||
+          event.type === "permission.asked" ||
+          event.type === "permission.replied",
       ),
       Stream.runForEach((event) =>
         Effect.gen(function* () {
           const sessionID = event.data.sessionID
+          if (event.type === "permission.asked") {
+            if (event.data.action !== "doom_loop" || event.data.metadata?.source !== permissionMetadata.source) return
+            requests.set(event.data.id, { sessionID, resources: event.data.resources })
+            return
+          }
+          if (event.type === "permission.replied") {
+            const request = requests.get(event.data.requestID)
+            if (request === undefined || request.sessionID !== sessionID) return
+            requests.delete(event.data.requestID)
+            if (event.data.reply !== "always") return
+            yield* Effect.forEach(
+              request.resources,
+              (resource) => ctx.storage.set(approvalKey(ctx.location.project.id, resource), true),
+              { discard: true },
+            )
+            return
+          }
           if (event.type === "session.deleted") {
             sessions.delete(sessionID)
+            for (const [id, request] of requests) {
+              if (request.sessionID === sessionID) requests.delete(id)
+            }
             yield* ctx.storage.remove(circuitKey(sessionID)).pipe(Effect.ignore)
             return
           }
@@ -329,7 +441,14 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
             return
           }
           mutate(sessionID, DoomLoopDetector.tighten)
-        }),
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("doom loop event handling failed", { event: event.type, cause: Cause.pretty(cause) }),
+          ),
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("doom loop event stream failed; event handling stopped", { cause: Cause.pretty(cause) }),
       ),
       Effect.forkScoped({ startImmediately: true }),
     )
