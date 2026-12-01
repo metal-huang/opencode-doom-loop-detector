@@ -41,6 +41,21 @@ const circuitKey = (sessionID: Session.ID) => `circuit:${sessionID}`
 const approvalKey = (projectID: string, resource: string) => `approval:${projectID}:${resource}`
 const permissionMetadata = { source: "opencode-doom-loop-detector" } as const
 
+// Structured, non-sensitive facts only: never copy raw tool arguments into permission metadata
+// or Permission.Event.Asked. Clients that display the call target read it locally via `source`.
+const promptMetadata = (input: {
+  signal: "a" | "b" | "c" | "guard" | "unobserved" | "circuit"
+  tool: string
+  count: number
+  aStreak?: number
+}) => ({
+  ...permissionMetadata,
+  signal: input.signal,
+  tool: input.tool,
+  count: input.count,
+  ...(input.aStreak === undefined ? {} : { aStreak: input.aStreak }),
+})
+
 const wildcardMatch = (input: string, pattern: string) => {
   const normalized = input.replaceAll("\\", "/")
   const escaped = pattern
@@ -52,13 +67,18 @@ const wildcardMatch = (input: string, pattern: string) => {
   return new RegExp(`^${suffix}$`, process.platform === "win32" ? "si" : "s").test(normalized)
 }
 
-// Match the host's last-matching-rule precedence, but do not treat its default */* allow as an
-// intentional doom_loop exemption.
-const explicitlyAllowed = (rules: Permission.Ruleset | undefined, resource: string) => {
+// Match the host's last-matching-rule precedence. Return true when configured rules already
+// govern this doom_loop resource intentionally — either an explicit allow more specific than */*
+// or an ask rule (such as a newer host's default `doom_loop/* -> ask`, where any `allow` arriving
+// at evaluate must come from host PermissionSaved). Only old-host `*/* -> allow` fallthroughs
+// (or unreadable rules) fall back to plugin KV and ask-downgrading.
+const governedByHost = (rules: Permission.Ruleset | undefined, resource: string) => {
   const rule = [...(rules ?? [])]
     .reverse()
     .find((rule) => wildcardMatch("doom_loop", rule.action) && wildcardMatch(resource, rule.resource))
-  return rule?.effect === "allow" && (rule.action !== "*" || rule.resource !== "*")
+  if (rule === undefined) return false
+  if (rule.effect === "ask") return true
+  return rule.effect === "allow" && (rule.action !== "*" || rule.resource !== "*")
 }
 
 const tagOf = (value: unknown): string | undefined =>
@@ -68,10 +88,15 @@ const tagOf = (value: unknown): string | undefined =>
       : undefined
     : undefined
 
+const innerErrorOf = (value: unknown): unknown =>
+  typeof value === "object" && value !== null && (value instanceof Tool.Error || tagOf(value) === "Tool.Error") && "error" in value
+    ? (value as { error: unknown }).error
+    : undefined
+
 // Typed permission failures carry free text (CorrectedError.feedback, host reasons), so log only
 // a tag. Plain defects have no typed error and may include the cause for diagnosis.
 const typedErrorTag = (error: unknown): string => {
-  const inner = error instanceof Tool.Error ? tagOf(error.error) : undefined
+  const inner = tagOf(innerErrorOf(error))
   return inner ?? tagOf(error) ?? (error instanceof Error ? "Error" : typeof error)
 }
 
@@ -178,10 +203,24 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
       Effect.gen(function* () {
         // The host settles explicit denies before evaluate. Other actions and non-allow effects pass through.
         if (event.action !== "doom_loop" || event.effect !== "allow") return
+        let sessionReadFailed = false
+        const sessionInfo = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
+          Effect.catchCause((cause) => {
+            sessionReadFailed = true
+            return Effect.logWarning("doom loop session permission read failed; treating resources as unapproved", {
+              sessionID: event.sessionID,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(undefined))
+          }),
+        )
+        // Mirror host Permission.configured (`agents.resolve(agentID ?? session.agent)`): when the
+        // evaluation omits `agent`, fall back to `session.agent` so host-governed doom_loop ask
+        // rules on the session's agent are still observed.
+        const agentID = event.agent ?? sessionInfo?.agent
         const agentPermissions =
-          event.agent === undefined
+          agentID === undefined
             ? undefined
-            : yield* ctx.agent.get({ agentID: event.agent }).pipe(
+            : yield* ctx.agent.get({ agentID }).pipe(
                 Effect.map((result) => result.data.permissions),
                 Effect.catchCause((cause) =>
                   Effect.logWarning("doom loop agent permission read failed; treating resources as unapproved", {
@@ -190,17 +229,11 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
                   }).pipe(Effect.as(undefined)),
                 ),
               )
-        const sessionPermissions = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
-          Effect.map((session) => session.permissions),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("doom loop session permission read failed; treating resources as unapproved", {
-              sessionID: event.sessionID,
-              cause: Cause.pretty(cause),
-            }).pipe(Effect.as(undefined)),
-          ),
-        )
+        const sessionPermissions = sessionInfo?.permissions
         const permissions = [...(agentPermissions ?? []), ...(sessionPermissions ?? [])]
-        const uncovered = event.resources.filter((resource) => !explicitlyAllowed(permissions, resource))
+        const uncovered = sessionReadFailed
+          ? [...event.resources]
+          : event.resources.filter((resource) => !governedByHost(permissions, resource))
         if (uncovered.length === 0) return
         const approved = yield* Effect.forEach(uncovered, (resource) =>
           ctx.storage.get(approvalKey(ctx.location.project.id, resource)).pipe(
@@ -257,7 +290,11 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
               action: "doom_loop",
               resources: [resource],
               save: [resource],
-              metadata: permissionMetadata,
+              metadata: promptMetadata({
+                signal: "circuit",
+                tool: event.tool,
+                count: verdict.count,
+              }),
               source: { type: "tool", messageID: event.messageID, id: event.id },
             }),
           )
@@ -284,7 +321,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
           // error and the host-wrapped `error` field), rather than by class identity.
           const corrected =
             tagOf(error) === "Permission.CorrectedError" ||
-            (error instanceof Tool.Error && tagOf(error.error) === "Permission.CorrectedError")
+            tagOf(innerErrorOf(error)) === "Permission.CorrectedError"
           if (!corrected) {
             yield* ctx.storage.set(circuitKey(event.sessionID), true).pipe(Effect.ignore)
             current.state.circuitBroken = true
@@ -317,7 +354,12 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
             action: "doom_loop",
             resources: [resource],
             save: [resource],
-            metadata: permissionMetadata,
+            metadata: promptMetadata({
+              signal: verdict.signal,
+              tool: event.tool,
+              count: verdict.count,
+              aStreak: verdict.aStreak,
+            }),
             source: { type: "tool", messageID: event.messageID, id: event.id },
           })
           .pipe(

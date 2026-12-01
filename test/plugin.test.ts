@@ -56,6 +56,7 @@ interface Harness {
   readonly evaluate: EvaluateHook
   readonly asserted: AssertCall[]
   readonly synthetics: SyntheticCall[]
+  readonly agentReads: ReadonlyArray<string>
   readonly interrupts: () => number
   readonly setOutcome: (outcome: Outcome) => void
   readonly publish: (event: TestEvent) => Effect.Effect<void, Error>
@@ -122,6 +123,7 @@ async function run(options?: {
   projectID?: string
   eventStream?: Stream.Stream<TestEvent>
   permissions?: Permission.Ruleset
+  sessionAgent?: string
   sessionPermissions?: Permission.Ruleset
   failContext?: boolean
   failStorage?: boolean
@@ -135,6 +137,7 @@ async function run(options?: {
   let evaluateHook: EvaluateHook | undefined
   const asserted: AssertCall[] = []
   const synthetics: SyntheticCall[] = []
+  const agentReads: string[] = []
   let interrupts = 0
   let outcome: Outcome = () => Effect.void
   const queue = Effect.runSync(Queue.unbounded<TestEvent>())
@@ -145,14 +148,16 @@ async function run(options?: {
   const ctx = {
     location: { project: { id: options?.projectID ?? projectID } },
     agent: {
-      get: () =>
-        options?.failAgent
+      get: (input: { agentID: string }) => {
+        agentReads.push(input.agentID)
+        return options?.failAgent
           ? Effect.fail(new Error("agent read failed"))
           : Effect.succeed({
               data: {
                 permissions: options?.permissions ?? [{ action: "*", resource: "*", effect: "allow" }],
               },
-            }),
+            })
+      },
     },
     tool: {
       hook: (name: string, callback: unknown) => {
@@ -175,7 +180,7 @@ async function run(options?: {
       get: () =>
         options?.failSession
           ? Effect.fail(new Error("session permission read failed"))
-          : Effect.succeed({ permissions: options?.sessionPermissions }),
+          : Effect.succeed({ agent: options?.sessionAgent, permissions: options?.sessionPermissions }),
       context: () =>
         options?.failContext
           ? Effect.fail(new Error("history read failed"))
@@ -219,6 +224,7 @@ async function run(options?: {
     evaluate: (input) => capture.observe(evaluateHook!(input)),
     asserted,
     synthetics,
+    agentReads,
     interrupts: () => interrupts,
     setOutcome: (next) => {
       outcome = next
@@ -547,6 +553,90 @@ describe("doom loop plugin (standalone)", () => {
       expect(notCovered.effect).toBe("ask")
     })
 
+    it("steps aside when the host already configures doom_loop ask rules so host PermissionSaved is authoritative", async () => {
+      const storage = new Map<string, unknown>()
+      // Newer host default (or user config) already sets doom_loop/* -> ask after */* -> allow.
+      const h = await run({
+        storage,
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "doom_loop", resource: "*", effect: "ask" },
+        ],
+      })
+      // When host PermissionSaved turns that ask into allow, the plugin does not downgrade it
+      // even when plugin KV has no shadow approval record.
+      const hostSavedAllow = evaluation("shell:host_saved", { effect: "allow" })
+      await Effect.runPromise(h.evaluate(hostSavedAllow))
+      expect(hostSavedAllow.effect).toBe("allow")
+
+      // After revoking host PermissionSaved, host passes effect: "ask"; stale plugin KV does not
+      // override it back to allow.
+      storage.set(`approval:${projectID}:shell:host_saved`, true)
+      const revokedAsk = evaluation("shell:host_saved", { effect: "ask" })
+      await Effect.runPromise(h.evaluate(revokedAsk))
+      expect(revokedAsk.effect).toBe("ask")
+
+      // Session-level doom_loop ask rule also hands authority back to host PermissionSaved.
+      const sessionAskHost = await run({
+        sessionPermissions: [{ action: "doom_loop", resource: "*", effect: "ask" }],
+      })
+      const sessionHostAllow = evaluation("shell:session_host_saved", { effect: "allow" })
+      await Effect.runPromise(sessionAskHost.evaluate(sessionHostAllow))
+      expect(sessionHostAllow.effect).toBe("allow")
+    })
+
+    it("falls back to session.agent when event.agent is omitted so host-saved allows stay allowed", async () => {
+      const h = await run({
+        sessionAgent: "build",
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "doom_loop", resource: "*", effect: "ask" },
+        ],
+      })
+      const hostSavedAllow = evaluation("shell:omitted_agent_allow", { agent: undefined, effect: "allow" })
+      await Effect.runPromise(h.evaluate(hostSavedAllow))
+      expect(hostSavedAllow.effect).toBe("allow")
+      expect(h.agentReads).toEqual(["build"])
+    })
+
+    it("keeps revoked host ask as ask when falling back to session.agent even with stale plugin KV", async () => {
+      const storage = new Map<string, unknown>([[`approval:${projectID}:shell:omitted_agent_revoked`, true]])
+      const h = await run({
+        storage,
+        sessionAgent: "build",
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "doom_loop", resource: "*", effect: "ask" },
+        ],
+      })
+      const revokedAsk = evaluation("shell:omitted_agent_revoked", { agent: undefined, effect: "ask" })
+      await Effect.runPromise(h.evaluate(revokedAsk))
+      expect(revokedAsk.effect).toBe("ask")
+    })
+
+    it("downgrades old-host wildcard allow to ask when both event.agent and session.agent are absent and no plugin KV exists", async () => {
+      const h = await run({
+        permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      })
+      const wildcardAllow = evaluation("shell:no_agent_old_host", { agent: undefined, effect: "allow" })
+      await Effect.runPromise(h.evaluate(wildcardAllow))
+      expect(wildcardAllow.effect).toBe("ask")
+      expect(h.agentReads).toEqual([])
+    })
+
+    it("fails safe to ask when session read fails even if event.agent has a doom_loop ask rule", async () => {
+      const h = await run({
+        failSession: true,
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "doom_loop", resource: "*", effect: "ask" },
+        ],
+      })
+      const event = evaluation("shell:session_fail_new_host", { effect: "allow" })
+      await Effect.runPromise(h.evaluate(event))
+      expect(event.effect).toBe("ask")
+    })
+
     it("never relaxes an explicit deny", async () => {
       const h = await run()
       const denied = evaluation("shell:abc", { effect: "deny" })
@@ -699,7 +789,12 @@ describe("doom loop plugin (standalone)", () => {
     // The breaker owns its saved resource: allowing B must not exempt the same signature's circuit.
     const sig = DoomLoopDetector.signature("shell", input)
     expect(h.asserted[0]?.resources).toEqual([`shell:${sig}:circuit`])
-    expect(h.asserted[0]?.metadata).toEqual({ source: "opencode-doom-loop-detector" })
+    expect(h.asserted[0]?.metadata).toEqual({
+      source: "opencode-doom-loop-detector",
+      signal: "circuit",
+      tool: "shell",
+      count: 12,
+    })
     const check = h.logs.find((log) => log.message[0] === "doom loop permission check")
     expect(check?.level).toBe("Info")
     expect(check?.message[1]).toMatchObject({ sessionID, tool: "shell", signal: "circuit" })
@@ -764,6 +859,36 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.logs.some((log) => log.message[0] === "sticky doom loop circuit blocked the call")).toBe(false)
     expect(JSON.stringify(h.logs)).not.toContain("corrected-secret-value")
     expect(h.interrupts()).toBe(0)
+  })
+
+  it("handles cross-realm host Tool.Error wrapping Permission.CorrectedError without instanceof", async () => {
+    const h = await run()
+    const input = { command: "probe" }
+    const out = (i: number) => `probe ${i}\nstatic line one\nstatic line two`
+    for (let i = 1; i <= 13; i++) {
+      await emit(h, "shell", input, `xr_${i}`, text(out(i)))
+    }
+    const feedback = "Use staging instead (cross-realm-secret)"
+    // Compiled opencode hosts do not share @opencode/schema across the plugin runtime boundary, so
+    // a host-wrapped Tool.Error has _tag === "Tool.Error" but fails `instanceof Tool.Error`.
+    const foreignToolError = {
+      _tag: "Tool.Error",
+      message: feedback,
+      error: { _tag: "Permission.CorrectedError", feedback },
+    }
+    expect(foreignToolError instanceof Tool.Error).toBe(false)
+    h.setOutcome(() => Effect.fail(foreignToolError as never))
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "xr_14"))))
+    const denied = h.logs.find((log) => log.message[0] === "doom loop permission not granted")
+    expect(denied?.level).toBe("Warn")
+    expect(denied?.message[1]).toMatchObject({ signal: "circuit", error: "Permission.CorrectedError" })
+    expect(JSON.stringify(h.logs)).not.toContain("cross-realm-secret")
+    expect(h.interrupts()).toBe(0)
+    // Circuit is NOT sticky after a cross-realm CorrectedError: a subsequent call still asks rather than short-circuiting.
+    h.setOutcome(() => Effect.void)
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "xr_15"))))
+    expect(h.asserted).toHaveLength(2)
+    expect(h.logs.some((log) => log.message[0] === "sticky doom loop circuit blocked the call")).toBe(false)
   })
 
   it("resets A and C on a real user message", async () => {
