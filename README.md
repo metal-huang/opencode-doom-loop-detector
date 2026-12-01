@@ -6,13 +6,13 @@ opencode v2 currently has no doom-loop detection: the `doom_loop` action is stil
 
 ## What it catches
 
-Four permission-backed detectors, plus a separate soft-only short-cycle reminder:
+Four permission-backed detectors, plus separate soft-only Signal D for short-output cycles:
 
 1. **Same-message guard** (the v1 behavior, unchanged): the same call emitted 3 times inside one assistant message asks once.
 2. **Signal A** — per-signature identical-output streak (warn 3, block 6). Counting is per signature, so periodic rotations and interleaved calls never reset it. A repeat only counts when the output is byte-identical, so a read-edit-test cycle with real progress never builds a streak. Shell signatures ignore only the narrative `description` field: rewording it preserves the streak, while changing `command` creates a different signature. File results use a fixed-size marker containing a hash of the full uri and mime (the returned name is ignored), so a changed attachment changes the file identity aside from hash collisions while a renamed file keeps the same identity.
 3. **Signal B** — line-level information novelty (warn 3/5, surgical ask at 8 only when that signature's A streak is ≥3, circuit breaker at 12). Outputs shorter than 3 lines are exempt. File attachment markers count as output lines: the same attachment adds nothing new, a changed attachment counts as new information.
 4. **Signal C** — per-signature failure-equivalence streak (warn 4, block 6). Volatile error tokens are normalized, and successes of other signatures do not reset it.
-5. **Short-output cycle** — successful, observable outputs with 0–2 normalized lines enter a bounded 48-hash recent window. A suffix of at least three complete periods, with period 2–16 and at least two distinct outputs, produces one `cycle` synthetic reminder (for example A/B/A/B/A/B at call 6). Inputs may change without hiding the cycle; a single repeated receipt does not qualify. The reminder never feeds B/C, asks permission, or trips the circuit. A sustained cycle does not remind again until the pattern breaks, and user messages, compaction, file changes, failures, unobserved calls, and longer outputs clear the window.
+5. **Signal D — short-output cycle**: successful, observable outputs with 0–2 normalized lines enter a bounded 48-hash recent window. A suffix of at least three complete periods, with period 2–16 and at least two distinct outputs, produces one `d` synthetic reminder (for example A/B/A/B/A/B at call 6). Inputs may change without hiding the cycle; a single repeated receipt does not qualify. Signal D never feeds B/C, asks permission, or trips the circuit. A sustained cycle does not remind again until the pattern breaks, and user messages, compaction, file changes, failures, unobserved calls, and longer outputs clear the window.
 
 Every stop goes through the existing `doom_loop` permission ask, so intentional polling always has an escape hatch. The plugin's evaluate hook raises the default agent's `*: allow` to `ask` for `doom_loop` only. Other actions are untouched, and host-evaluated explicit denies remain denied.
 
@@ -20,7 +20,7 @@ An effective, more-specific agent or current-session `doom_loop` allow rule is r
 
 The evaluate API exposes only the final effect, not whether an allow came from an old host-saved approval or the default wildcard. Consequently, approvals saved before v0.3 cannot be imported reliably and may require one fresh confirmation after upgrading. Their historical unsuffixed A resource remains distinct from B/C/circuit. There is also no public synchronization channel by which revoking a host saved permission can revoke this plugin's own KV Always record; the plugin does not claim to synchronize such revocations. A user message resets A/C as well as B and the breaker (per-turn scope), so a periodic legitimate re-check cannot accumulate into a block over days.
 
-Known soft-warning boundaries: A can remind on the third identical input/output call in one turn, even for intentional repeated polling or inspection; this tier never hard-blocks. Separately, legitimate edits alternating between two files can have stable short receipts even when every edit input changes, satisfying the cycle rule at six calls. Both reminders are synthetic and soft-only; the cycle reminder does not advance B or the circuit breaker.
+Known soft-warning boundaries: A can remind on the third identical input/output call in one turn, even for intentional repeated polling or inspection; this tier never hard-blocks. Separately, legitimate edits alternating between two files can have stable short receipts even when every edit input changes, satisfying Signal D at six calls. Both reminders are synthetic and soft-only; Signal D does not advance B or the circuit breaker.
 
 ## Install
 

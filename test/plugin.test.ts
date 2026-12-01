@@ -428,7 +428,7 @@ describe("doom loop plugin (standalone)", () => {
       expect(JSON.stringify(h.logs)).not.toContain(out)
     })
 
-    it("emits exactly one synthetic cycle warning at six alternating short outputs and stays soft-only through 16", async () => {
+    it("emits exactly one synthetic Signal D warning at six alternating short outputs and stays soft-only through 16", async () => {
       const h = await run()
       for (let i = 1; i <= 16; i++) {
         const input = { command: `cycle-command-${i}`, description: `changing description ${i}` }
@@ -443,15 +443,15 @@ describe("doom loop plugin (standalone)", () => {
       }
       expect(h.asserted).toHaveLength(0)
       expect(h.synthetics[0]).toMatchObject({
-        description: "Doom-loop detector warning: signal cycle",
-        metadata: { source: "opencode-doom-loop-detector", signal: "cycle" },
+        description: "Doom-loop detector warning: signal d",
+        metadata: { source: "opencode-doom-loop-detector", signal: "d" },
         delivery: "steer",
         resume: false,
       })
       expect(h.synthetics[0]?.text).toContain("stable alternating/cycle pattern")
       const delivered = h.logs.find((log) => log.message[0] === "doom loop synthetic warning delivered")
       expect(delivered?.level).toBe("Info")
-      expect(delivered?.message[1]).toMatchObject({ sessionID, tool: "shell", signal: "cycle" })
+      expect(delivered?.message[1]).toMatchObject({ sessionID, tool: "shell", signal: "d" })
       expect(JSON.stringify(h.logs)).not.toContain("cycle-alpha")
       expect(JSON.stringify(h.logs)).not.toContain("cycle-command")
     })
@@ -491,7 +491,7 @@ describe("doom loop plugin (standalone)", () => {
           )
           expect(h.synthetics, name).toHaveLength(i === 6 ? 1 : 0)
         }
-        expect(h.synthetics[0]?.metadata, name).toMatchObject({ signal: "cycle" })
+        expect(h.synthetics[0]?.metadata, name).toMatchObject({ signal: "d" })
       }
     })
   })
@@ -899,7 +899,7 @@ describe("doom loop plugin (standalone)", () => {
     await Effect.runPromise(h.after(event))
     expect(event.result).toEqual(result)
     expect(h.synthetics).toHaveLength(1)
-    expect(h.synthetics[0]?.metadata).toMatchObject({ signal: "cycle" })
+    expect(h.synthetics[0]?.metadata).toMatchObject({ signal: "d" })
   })
 
   it("folds an already alerted short cycle without producing an unexpected repeat", async () => {

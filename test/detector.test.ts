@@ -415,7 +415,7 @@ describe("doom loop detector", () => {
     })
   })
 
-  describe("short-output cycle detection", () => {
+  describe("Signal D short-output cycle detection", () => {
     const record = (state: State, text: string, index: number) =>
       DoomLoopDetector.recordCompleted(state, {
         tool: "shell",
@@ -921,10 +921,11 @@ describe("doom loop detector", () => {
   })
 
   describe("warning signal classification", () => {
-    it("classifies A+B and A+cycle combinations and retains the unknown fallback", () => {
+    it("classifies D, A+B, and A+D and retains the unknown fallback", () => {
       const a = DoomLoopDetector.copy.warnA("grep", 3)
+      expect(DoomLoopDetector.warningSignal("grep", DoomLoopDetector.copy.warnCycle)).toBe("d")
       expect(DoomLoopDetector.warningSignal("grep", `${a}\n\n${DoomLoopDetector.copy.warnB3}`)).toBe("a+b")
-      expect(DoomLoopDetector.warningSignal("grep", `${a}\n\n${DoomLoopDetector.copy.warnCycle}`)).toBe("a+cycle")
+      expect(DoomLoopDetector.warningSignal("grep", `${a}\n\n${DoomLoopDetector.copy.warnCycle}`)).toBe("a+d")
       expect(DoomLoopDetector.warningSignal("grep", "unrecognized warning combination")).toBe("a+b")
     })
   })
