@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.2] - 2026-12-02
+
+### Changed
+
+- Signal B line hashing now stores fixed 16-char hashes for every line instead of truncating long lines: lines `<= 64KB` run full volatile-token normalization + `fnv64` without dropping middle text, and lines `> 64KB` skip regex normalization and compute a BigInt-free 64-bit full-line raw hash.
+- When a host or user configuration already defines a `doom_loop` `ask` rule, the standalone plugin steps aside so host `PermissionSaved` remains the single source of truth.
+- Permission ask metadata now carries only structured non-sensitive facts (`source`, `signal`, `tool`, `count`, and optional `aStreak`), omitting raw command/argument summaries.
+
+### Fixed
+
+- Resolved `session.agent` as a fallback when `event.agent` is omitted in permission evaluation, matching host agent-resolution semantics and keeping fail-safe behavior on session/agent lookup errors.
+- Identified host-wrapped `Tool.Error` by structural `_tag` (`"Tool.Error"`) rather than `instanceof Tool.Error`, fixing cross-realm `Permission.CorrectedError` handling when compiled hosts do not share `@opencode/schema` with external plugins.
+- Verified standalone `dist/index.js` end-to-end inside real `opencode v2.4.3` TUI (Signal A and Signal B loops, synthetic reminder delivery, Allow once, and Reject).
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed

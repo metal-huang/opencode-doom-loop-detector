@@ -54,7 +54,7 @@ No configuration is required. The default thresholds are the ones above.
 
 ## Verification
 
-- This package: 108 tests pass (57 detector + 50 integration + 1 load smoke test); `bun test`, `bun run typecheck`, and `bun run build` are clean.
+- This package: 109 tests pass (57 detector + 51 integration + 1 load smoke test); `bun test`, `bun run typecheck`, and `bun run build` are clean.
 - Upstream PR: 76 doom-loop core tests + host permission, schema, and TUI permission tests pass; typecheck and `oxlint` are clean.
 - Upstream PR: https://github.com/anomalyco/opencode/pull/61328
 - Incident analysis and call-by-call replays: https://metal-huang.github.io/opencode/doom-loop-report/
