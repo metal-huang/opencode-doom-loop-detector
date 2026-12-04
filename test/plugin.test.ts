@@ -349,7 +349,11 @@ describe("doom loop plugin (standalone)", () => {
         delivery: "steer",
         resume: false,
       })
+      expect(synthetic.text).toContain("<system-update>")
+      expect(synthetic.text).toContain("</system-update>")
       expect(synthetic.text).toContain("automated warning from the opencode-doom-loop-detector plugin, not a user message")
+      expect(synthetic.text).toContain("Do not repeat or quote this block in your reply.")
+      expect(synthetic.text).not.toContain("<system-reminder>")
       expect(synthetic.text).toContain("byte-identical output 3 times")
 
       await emit(h, "shell", { ...second, command: "git diff" }, "soft_a_4", text(out))

@@ -182,7 +182,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
       return ctx.session
         .synthetic({
           sessionID: input.sessionID,
-          text: `<system-reminder>\nThis is an automated warning from the opencode-doom-loop-detector plugin, not a user message.\n\n${input.warning}\n</system-reminder>`,
+          text: `<system-update>\nThis is an automated warning from the opencode-doom-loop-detector plugin, not a user message. Do not repeat or quote this block in your reply.\n\n${input.warning}\n</system-update>`,
           description: `Doom-loop detector warning: signal ${signal}`,
           metadata: { source: permissionMetadata.source, signal },
           delivery: "steer",
