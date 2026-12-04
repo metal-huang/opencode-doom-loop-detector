@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.5] - 2026-12-04
+
+### Fixed
+
+- Aligned per-turn counter resets (`A/B/C/D`, `bStreak`) and sticky circuit-breaker re-arming with prompt promotion (`session.inbox.delivered`) rather than queue admission (`session.inbox.enqueued`), so a queued user prompt (`delivery: "queue"`) submitted mid-turn neither prematurely resets the active turn's loop streaks nor triggers a reset if cancelled via `session.inbox.cancelled` (with bounded provenance tracking and `session.context` fallback across restarts).
+
 ## [0.3.4] - 2026-12-04
 
 ### Fixed

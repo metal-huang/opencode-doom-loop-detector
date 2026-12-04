@@ -120,6 +120,7 @@ function makeHistoryError(id: string, tool: string, input: unknown, message: str
 async function run(options?: {
   history?: SessionMessage.Info[]
   cap?: number
+  inboxCap?: number
   storage?: Map<string, unknown>
   projectID?: string
   eventStream?: Stream.Stream<TestEvent>
@@ -237,7 +238,11 @@ async function run(options?: {
 
   await Effect.runPromise(
     capture.observe(
-      Effect.provideService(makePlugin({ maxTrackedSessions: options?.cap }).effect(ctx as never), Scope.Scope, scope),
+      Effect.provideService(
+        makePlugin({ maxTrackedSessions: options?.cap, maxTrackedInbox: options?.inboxCap }).effect(ctx as never),
+        Scope.Scope,
+        scope,
+      ),
     ),
   )
 
@@ -490,19 +495,29 @@ describe("doom loop plugin (standalone)", () => {
       expect(JSON.stringify(h.logs)).not.toContain("cycle-command")
     })
 
-    it("clears cycle progress on real user, compaction, and file-change events", async () => {
+    it("clears cycle progress on real user delivery, compaction, and file-change events", async () => {
       const events = [
         [
           "user",
-          {
-            type: "session.inbox.enqueued",
-            data: { sessionID, item: { type: "user", payload: { text: "continue" }, delivery: "queue" } },
-          } as unknown as TestEvent,
+          [
+            {
+              type: "session.inbox.enqueued",
+              data: {
+                inboxID: "msg_inb_cycle_user",
+                sessionID,
+                item: { type: "user", payload: { text: "continue" }, delivery: "queue" },
+              },
+            } as unknown as TestEvent,
+            {
+              type: "session.inbox.delivered",
+              data: { inboxID: "msg_inb_cycle_user", sessionID },
+            } as unknown as TestEvent,
+          ],
         ],
-        ["compaction", { type: "session.compaction.ended", data: { sessionID } } as unknown as TestEvent],
-        ["files", { type: "session.step.ended", data: { sessionID, files: ["a.ts"] } } as unknown as TestEvent],
+        ["compaction", [{ type: "session.compaction.ended", data: { sessionID } } as unknown as TestEvent]],
+        ["files", [{ type: "session.step.ended", data: { sessionID, files: ["a.ts"] } } as unknown as TestEvent]],
       ] as const
-      for (const [name, resetEvent] of events) {
+      for (const [name, resetEvents] of events) {
         const h = await run()
         for (let i = 1; i <= 5; i++) {
           await emit(
@@ -513,7 +528,9 @@ describe("doom loop plugin (standalone)", () => {
             text(i % 2 === 1 ? "a" : "b"),
           )
         }
-        await Effect.runPromise(h.publish(resetEvent))
+        for (const resetEvent of resetEvents) {
+          await Effect.runPromise(h.publish(resetEvent))
+        }
         await settleEvents()
         for (let i = 1; i <= 6; i++) {
           await emit(
@@ -1000,16 +1017,26 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.logs.some((log) => log.message[0] === "sticky doom loop circuit blocked the call")).toBe(false)
   })
 
-  it("resets A and C on a real user message", async () => {
+  it("resets A and C when a real user message is delivered", async () => {
     const deferred = Promise.withResolvers<void>()
-    const userEvent = {
-      type: "session.inbox.enqueued",
-      data: { sessionID, item: { type: "user", payload: { text: "stop that" }, delivery: "queue" } },
-    }
+    const userEvents = [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_user_reset",
+          sessionID,
+          item: { type: "user", payload: { text: "stop that" }, delivery: "queue" },
+        },
+      },
+      {
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_user_reset", sessionID },
+      },
+    ]
     const h = await run({
-      // The event stream emits the user message when the test resolves it after six calls.
+      // The event stream emits enqueue + delivery when the test resolves it after six calls.
       eventStream: Stream.fromEffect(Effect.promise(() => deferred.promise)).pipe(
-        Stream.map(() => userEvent),
+        Stream.flatMap(() => Stream.fromIterable(userEvents)),
         Stream.concat(Stream.never),
       ) as never,
     })
@@ -1032,18 +1059,25 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.asserted).toHaveLength(0)
   })
 
-  it("does not reset A or C when a synthetic inbox message is enqueued", async () => {
+  it("does not reset A or C when a synthetic inbox message is enqueued and delivered", async () => {
     const deferred = Promise.withResolvers<void>()
-    const syntheticEvent = {
-      type: "session.inbox.enqueued",
-      data: {
-        sessionID,
-        item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+    const syntheticEvents = [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_syn_1",
+          sessionID,
+          item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+        },
       },
-    }
+      {
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_syn_1", sessionID },
+      },
+    ]
     const h = await run({
       eventStream: Stream.fromEffect(Effect.promise(() => deferred.promise)).pipe(
-        Stream.map(() => syntheticEvent),
+        Stream.flatMap(() => Stream.fromIterable(syntheticEvents)),
         Stream.concat(Stream.never),
       ) as never,
     })
@@ -1066,20 +1100,27 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.asserted[1]?.resources).toEqual([`edit:${DoomLoopDetector.signature("edit", failureInput)}:c`])
   })
 
-  it("does not re-arm a sticky circuit when a synthetic inbox message is enqueued", async () => {
+  it("does not re-arm a sticky circuit when a synthetic inbox message is enqueued and delivered", async () => {
     const deferred = Promise.withResolvers<void>()
-    const syntheticEvent = {
-      type: "session.inbox.enqueued",
-      data: {
-        sessionID,
-        item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+    const syntheticEvents = [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_syn_2",
+          sessionID,
+          item: { type: "synthetic", payload: { text: "detector warning" }, delivery: "steer" },
+        },
       },
-    }
+      {
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_syn_2", sessionID },
+      },
+    ]
     const storage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
     const h = await run({
       storage,
       eventStream: Stream.fromEffect(Effect.promise(() => deferred.promise)).pipe(
-        Stream.map(() => syntheticEvent),
+        Stream.flatMap(() => Stream.fromIterable(syntheticEvents)),
         Stream.concat(Stream.never),
       ) as never,
     })
@@ -1093,6 +1134,169 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.interrupts()).toBe(2)
     expect(storage.get(`circuit:${sessionID}`)).toBe(true)
     expect(h.asserted).toHaveLength(0)
+  })
+
+  it("keeps active-turn streaks intact while a queued user prompt is parked or cancelled, resetting only on delivery", async () => {
+    const storage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
+    const hCircuit = await run({ storage })
+    const probe = { command: "probe" }
+    // Enqueueing a queued user prompt mid-turn must NOT prematurely re-arm a sticky circuit.
+    await Effect.runPromise(
+      hCircuit.publish({
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_queued_circuit",
+          sessionID,
+          item: { type: "user", payload: { text: "hold on" }, delivery: "queue" },
+        },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(storage.get(`circuit:${sessionID}`)).toBe(true)
+    await Effect.runPromise(Effect.exit(hCircuit.before(beforeEvent("shell", probe, "qc_1"))))
+    expect(hCircuit.interrupts()).toBe(1)
+    // Promoting the queued user prompt (`delivered`) re-arms the circuit.
+    await Effect.runPromise(
+      hCircuit.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_queued_circuit", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(storage.has(`circuit:${sessionID}`)).toBe(false)
+    expect(Exit.isSuccess(await Effect.runPromise(Effect.exit(hCircuit.before(beforeEvent("shell", probe, "qc_2")))))).toBe(true)
+
+    // Mid-turn Signal A streak: cancelled or parked queued prompts do not wipe Turn 1's streak.
+    const h = await run()
+    const input = { command: "git status" }
+    const out = "on branch main\nnothing to commit\nworking tree clean"
+    for (let i = 1; i <= 5; i++) await emit(h, "shell", input, `q_turn1_${i}`, text(out))
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_cancelled",
+          sessionID,
+          item: { type: "user", payload: { text: "cancel me" }, delivery: "queue" },
+        },
+      } as unknown as TestEvent),
+    )
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.cancelled",
+        data: { inboxID: "msg_inb_cancelled", sessionID },
+      } as unknown as TestEvent),
+    )
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_parked",
+          sessionID,
+          item: { type: "user", payload: { text: "next turn" }, delivery: "queue" },
+        },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    await emit(h, "shell", input, "q_turn1_6", text(out))
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "q_turn1_7"))))
+    expect(h.asserted).toHaveLength(1)
+    expect(h.asserted[0]?.metadata).toMatchObject({ signal: "a", count: 6 })
+    // Turn 2 promotes msg_inb_parked: A resets cleanly.
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_parked", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "q_turn2_1"))))
+    expect(h.asserted).toHaveLength(1)
+  })
+
+  it("resolves pre-restart or evicted inbox deliveries from session.context and fails safe on context read errors", async () => {
+    const storage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
+    const h = await run({
+      storage,
+      history: [
+        { id: "msg_inb_pre_user", type: "user", text: "resume" } as unknown as SessionMessage.Info,
+        { id: "msg_inb_pre_syn", type: "synthetic", text: "reminder" } as unknown as SessionMessage.Info,
+      ],
+    })
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_pre_syn", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(storage.get(`circuit:${sessionID}`)).toBe(true)
+
+    await Effect.runPromise(
+      h.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_pre_user", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(storage.has(`circuit:${sessionID}`)).toBe(false)
+
+    // Eviction past inboxCap=1 falls back to session.context accurately.
+    const hEvict = await run({
+      inboxCap: 1,
+      history: [{ id: "msg_inb_evicted", type: "user", text: "evicted" } as unknown as SessionMessage.Info],
+    })
+    const input = { command: "git status" }
+    const out = "on branch main\nnothing to commit\nworking tree clean"
+    for (let i = 1; i <= 6; i++) await emit(hEvict, "shell", input, `evc_${i}`, text(out))
+    await Effect.runPromise(
+      hEvict.publish({
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_evicted",
+          sessionID,
+          item: { type: "user", payload: { text: "evicted" }, delivery: "queue" },
+        },
+      } as unknown as TestEvent),
+    )
+    await Effect.runPromise(
+      hEvict.publish({
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "msg_inb_newer",
+          sessionID,
+          item: { type: "synthetic", payload: { text: "newer" }, delivery: "steer" },
+        },
+      } as unknown as TestEvent),
+    )
+    await Effect.runPromise(
+      hEvict.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_evicted", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    await Effect.runPromise(Effect.exit(hEvict.before(beforeEvent("shell", input, "evc_7"))))
+    expect(hEvict.asserted).toHaveLength(0)
+
+    // Failing session.context on an unknown inboxID logs WARN and skips reset.
+    const failStorage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
+    const hFail = await run({ storage: failStorage, failContext: true })
+    await Effect.runPromise(
+      hFail.publish({
+        type: "session.inbox.delivered",
+        data: { inboxID: "msg_inb_unknown", sessionID },
+      } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(failStorage.get(`circuit:${sessionID}`)).toBe(true)
+    expect(
+      hFail.logs.some(
+        (log) =>
+          log.level === "Warn" &&
+          log.message[0] === "doom loop inbox delivery context read failed; skipping user reset",
+      ),
+    ).toBe(true)
   })
 
   it("folds durable history into A on first touch and challenges the 7th identical emission", async () => {

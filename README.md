@@ -54,8 +54,8 @@ No configuration is required. The default thresholds are the ones above.
 
 ## Verification
 
-- This package: 112 tests pass (57 detector + 53 integration + 2 load smoke tests); `bun test`, `bun run typecheck`, and `bun run build` are clean.
-- Upstream PR: 76 doom-loop core tests + host permission, schema, and TUI permission tests pass; typecheck and `oxlint` are clean.
+- This package: 114 tests pass (57 detector + 55 integration + 2 load smoke tests); `bun test`, `bun run typecheck`, and `bun run build` are clean.
+- Upstream PR: 78 doom-loop core tests + host permission, schema, and TUI permission tests pass; typecheck, docs build, and `oxlint` are clean.
 - Upstream PR: https://github.com/anomalyco/opencode/pull/61328
 - Incident analysis and call-by-call replays: https://metal-huang.github.io/opencode/doom-loop-report/
 - Prior-art review of 14 harnesses: https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html
