@@ -57,6 +57,7 @@ interface Harness {
   readonly asserted: AssertCall[]
   readonly synthetics: SyntheticCall[]
   readonly agentReads: ReadonlyArray<string>
+  readonly agentLists: () => number
   readonly interrupts: () => number
   readonly setOutcome: (outcome: Outcome) => void
   readonly publish: (event: TestEvent) => Effect.Effect<void, Error>
@@ -123,12 +124,19 @@ async function run(options?: {
   projectID?: string
   eventStream?: Stream.Stream<TestEvent>
   permissions?: Permission.Ruleset
+  agents?: ReadonlyArray<{
+    id: string
+    mode: "subagent" | "primary" | "all"
+    hidden: boolean
+    permissions: Permission.Ruleset
+  }>
   sessionAgent?: string
   sessionPermissions?: Permission.Ruleset
   failContext?: boolean
   failStorage?: boolean
   failSynthetic?: boolean
   failAgent?: boolean
+  failAgentList?: boolean
   failSession?: boolean
   failApprovalWrites?: boolean
 }): Promise<Harness> {
@@ -138,6 +146,7 @@ async function run(options?: {
   const asserted: AssertCall[] = []
   const synthetics: SyntheticCall[] = []
   const agentReads: string[] = []
+  let agentLists = 0
   let interrupts = 0
   let outcome: Outcome = () => Effect.void
   const queue = Effect.runSync(Queue.unbounded<TestEvent>())
@@ -156,6 +165,21 @@ async function run(options?: {
               data: {
                 permissions: options?.permissions ?? [{ action: "*", resource: "*", effect: "allow" }],
               },
+            })
+      },
+      list: () => {
+        agentLists++
+        return options?.failAgentList || options?.failAgent
+          ? Effect.fail(new Error("agent list read failed"))
+          : Effect.succeed({
+              data: options?.agents ?? [
+                {
+                  id: "build",
+                  mode: "primary" as const,
+                  hidden: false,
+                  permissions: options?.permissions ?? [{ action: "*", resource: "*", effect: "allow" }],
+                },
+              ],
             })
       },
     },
@@ -203,7 +227,6 @@ async function run(options?: {
           : Effect.sync(() => void storage.set(key, value)),
       remove: (key: string) =>
         Effect.sync(() => {
-          console.log("storage.remove", key)
           void storage.delete(key)
         }),
     },
@@ -225,6 +248,7 @@ async function run(options?: {
     asserted,
     synthetics,
     agentReads,
+    agentLists: () => agentLists,
     interrupts: () => interrupts,
     setOutcome: (next) => {
       outcome = next
@@ -626,19 +650,100 @@ describe("doom loop plugin (standalone)", () => {
       await Effect.runPromise(h.evaluate(wildcardAllow))
       expect(wildcardAllow.effect).toBe("ask")
       expect(h.agentReads).toEqual([])
+      expect(h.agentLists()).toBe(1)
     })
 
-    it("fails safe to ask when session read fails even if event.agent has a doom_loop ask rule", async () => {
+    it("resolves the first selectable primary agent via agent.list when both event.agent and session.agent are omitted", async () => {
       const h = await run({
+        agents: [
+          {
+            id: "explore",
+            mode: "subagent",
+            hidden: false,
+            permissions: [{ action: "*", resource: "*", effect: "allow" }],
+          },
+          {
+            id: "compaction",
+            mode: "primary",
+            hidden: true,
+            permissions: [{ action: "*", resource: "*", effect: "allow" }],
+          },
+          {
+            id: "build",
+            mode: "primary",
+            hidden: false,
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "doom_loop", resource: "*", effect: "ask" },
+            ],
+          },
+        ],
+      })
+      const hostSavedAllow = evaluation("shell:new_session_host_saved", { agent: undefined, effect: "allow" })
+      await Effect.runPromise(h.evaluate(hostSavedAllow))
+      expect(hostSavedAllow.effect).toBe("allow")
+      expect(h.agentReads).toEqual([])
+      expect(h.agentLists()).toBe(1)
+
+      const noSelectablePrimary = await run({
+        agents: [
+          {
+            id: "explore",
+            mode: "subagent",
+            hidden: false,
+            permissions: [{ action: "doom_loop", resource: "*", effect: "ask" }],
+          },
+        ],
+      })
+      const fallbackAsk = evaluation("shell:no_primary_agent", { agent: undefined, effect: "allow" })
+      await Effect.runPromise(noSelectablePrimary.evaluate(fallbackAsk))
+      expect(fallbackAsk.effect).toBe("ask")
+    })
+
+    it("treats universal wildcard variants (** and * *) as old-host fallthroughs rather than explicit allows", async () => {
+      for (const rule of [
+        { action: "**", resource: "*", effect: "allow" as const },
+        { action: "*", resource: "**", effect: "allow" as const },
+        { action: "* *", resource: "* *", effect: "allow" as const },
+      ]) {
+        const h = await run({ permissions: [rule] })
+        const event = evaluation("shell:universal_variant", { effect: "allow" })
+        await Effect.runPromise(h.evaluate(event))
+        expect(event.effect).toBe("ask")
+      }
+    })
+
+    it("fails safe to ask when session or agent rule reads fail even if the other scope has a doom_loop ask rule", async () => {
+      const sessionFail = await run({
         failSession: true,
         permissions: [
           { action: "*", resource: "*", effect: "allow" },
           { action: "doom_loop", resource: "*", effect: "ask" },
         ],
       })
-      const event = evaluation("shell:session_fail_new_host", { effect: "allow" })
-      await Effect.runPromise(h.evaluate(event))
-      expect(event.effect).toBe("ask")
+      const sessionFailEvent = evaluation("shell:session_fail_new_host", { effect: "allow" })
+      await Effect.runPromise(sessionFail.evaluate(sessionFailEvent))
+      expect(sessionFailEvent.effect).toBe("ask")
+
+      const agentGetFail = await run({
+        failAgent: true,
+        sessionPermissions: [{ action: "doom_loop", resource: "*", effect: "ask" }],
+      })
+      const agentGetFailEvent = evaluation("shell:agent_get_fail_session_ask", { effect: "allow" })
+      await Effect.runPromise(agentGetFail.evaluate(agentGetFailEvent))
+      expect(agentGetFailEvent.effect).toBe("ask")
+
+      const agentListFail = await run({
+        failAgentList: true,
+        sessionPermissions: [{ action: "doom_loop", resource: "*", effect: "ask" }],
+      })
+      const agentListFailEvent = evaluation("shell:agent_list_fail", { agent: undefined, effect: "allow" })
+      await Effect.runPromise(agentListFail.evaluate(agentListFailEvent))
+      expect(agentListFailEvent.effect).toBe("ask")
+      const warning = agentListFail.logs.find(
+        (log) => log.message[0] === "doom loop agent permission read failed; treating resources as unapproved",
+      )
+      expect(warning?.level).toBe("Warn")
     })
 
     it("never relaxes an explicit deny", async () => {

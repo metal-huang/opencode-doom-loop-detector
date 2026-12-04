@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.4] - 2026-12-04
+
+### Fixed
+
+- When both `event.agent` and `session.agent` are omitted (such as a brand-new root session before an agent is explicitly pinned), `permission.evaluate` now resolves the host's first selectable primary agent (`mode !== "subagent" && !hidden` via `agent.list`), matching host `Agent.Service.resolve` semantics and preserving unified fail-safe downgrading when session or agent rule reads fail.
+- `governedByHost` now matches all universal wildcard forms (`*`, `**`, `* *`) identically to host `PermissionPolicy.isUniversalPattern` instead of checking only literal `"*"`.
+- Added `"prepack": "bun run build"` and a `dist/index.js` entrypoint smoke test so published tarballs cannot carry a stale bundle.
+
 ## [0.3.3] - 2026-12-04
 
 ### Changed

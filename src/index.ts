@@ -67,18 +67,20 @@ const wildcardMatch = (input: string, pattern: string) => {
   return new RegExp(`^${suffix}$`, process.platform === "win32" ? "si" : "s").test(normalized)
 }
 
+const isUniversalPattern = (pattern: string): boolean => /^\*+(?: \*)?$/.test(pattern)
+
 // Match the host's last-matching-rule precedence. Return true when configured rules already
-// govern this doom_loop resource intentionally — either an explicit allow more specific than */*
-// or an ask rule (such as a newer host's default `doom_loop/* -> ask`, where any `allow` arriving
-// at evaluate must come from host PermissionSaved). Only old-host `*/* -> allow` fallthroughs
-// (or unreadable rules) fall back to plugin KV and ask-downgrading.
+// govern this doom_loop resource intentionally — either an explicit allow more specific than universal
+// wildcards (`*`, `**`, `* *`) or an ask rule (such as a newer host's default `doom_loop/* -> ask`,
+// where any `allow` arriving at evaluate must come from host PermissionSaved). Only old-host universal
+// wildcard fallthroughs (or unreadable rules) fall back to plugin KV and ask-downgrading.
 const governedByHost = (rules: Permission.Ruleset | undefined, resource: string) => {
   const rule = [...(rules ?? [])]
     .reverse()
     .find((rule) => wildcardMatch("doom_loop", rule.action) && wildcardMatch(resource, rule.resource))
   if (rule === undefined) return false
   if (rule.effect === "ask") return true
-  return rule.effect === "allow" && (rule.action !== "*" || rule.resource !== "*")
+  return rule.effect === "allow" && (!isUniversalPattern(rule.action) || !isUniversalPattern(rule.resource))
 }
 
 const tagOf = (value: unknown): string | undefined =>
@@ -203,35 +205,48 @@ export function makePlugin(options?: { maxTrackedSessions?: number }) {
       Effect.gen(function* () {
         // The host settles explicit denies before evaluate. Other actions and non-allow effects pass through.
         if (event.action !== "doom_loop" || event.effect !== "allow") return
-        let sessionReadFailed = false
+        let rulesReadFailed = false
         const sessionInfo = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
           Effect.catchCause((cause) => {
-            sessionReadFailed = true
+            rulesReadFailed = true
             return Effect.logWarning("doom loop session permission read failed; treating resources as unapproved", {
               sessionID: event.sessionID,
               cause: Cause.pretty(cause),
             }).pipe(Effect.as(undefined))
           }),
         )
-        // Mirror host Permission.configured (`agents.resolve(agentID ?? session.agent)`): when the
-        // evaluation omits `agent`, fall back to `session.agent` so host-governed doom_loop ask
-        // rules on the session's agent are still observed.
+        // Mirror host Permission.configured (`agents.resolve(agentID ?? session.agent)`): fall back to
+        // `session.agent`, and when both are absent (e.g. a new root session before switching agents),
+        // resolve the host's first selectable primary agent (`mode !== "subagent" && !hidden`) via `agent.list`.
         const agentID = event.agent ?? sessionInfo?.agent
-        const agentPermissions =
-          agentID === undefined
-            ? undefined
-            : yield* ctx.agent.get({ agentID }).pipe(
+        const agentPermissions = rulesReadFailed
+          ? undefined
+          : agentID !== undefined
+            ? yield* ctx.agent.get({ agentID }).pipe(
                 Effect.map((result) => result.data.permissions),
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("doom loop agent permission read failed; treating resources as unapproved", {
+                Effect.catchCause((cause) => {
+                  rulesReadFailed = true
+                  return Effect.logWarning("doom loop agent permission read failed; treating resources as unapproved", {
                     sessionID: event.sessionID,
                     cause: Cause.pretty(cause),
-                  }).pipe(Effect.as(undefined)),
+                  }).pipe(Effect.as(undefined))
+                }),
+              )
+            : yield* ctx.agent.list().pipe(
+                Effect.map(
+                  (result) => result.data.find((agent) => agent.mode !== "subagent" && !agent.hidden)?.permissions,
                 ),
+                Effect.catchCause((cause) => {
+                  rulesReadFailed = true
+                  return Effect.logWarning("doom loop agent permission read failed; treating resources as unapproved", {
+                    sessionID: event.sessionID,
+                    cause: Cause.pretty(cause),
+                  }).pipe(Effect.as(undefined))
+                }),
               )
         const sessionPermissions = sessionInfo?.permissions
         const permissions = [...(agentPermissions ?? []), ...(sessionPermissions ?? [])]
-        const uncovered = sessionReadFailed
+        const uncovered = rulesReadFailed
           ? [...event.resources]
           : event.resources.filter((resource) => !governedByHost(permissions, resource))
         if (uncovered.length === 0) return

@@ -8,3 +8,12 @@ it("the package default export has an id and an effect function", async () => {
   expect(m.default.id).toBe("opencode.doom.loop")
   expect(typeof m.default.effect).toBe("function")
 })
+
+it("the built dist entrypoint exports the same plugin contract", async () => {
+  const m = (await import(new URL("../dist/index.js", import.meta.url).href)) as {
+    default?: { id?: string; effect?: unknown }
+  }
+  expect(m.default).toBeDefined()
+  expect(m.default?.id).toBe("opencode.doom.loop")
+  expect(typeof m.default?.effect).toBe("function")
+})
