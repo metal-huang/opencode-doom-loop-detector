@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3] - 2026-12-04
+
+### Changed
+
+- Switched synthetic soft warnings from `<system-reminder>` to OpenCode's native `<system-update>` wrapper and added an explicit instruction not to repeat or quote the block in model replies (prevents smaller local models from echoing unfamiliar XML tags as their final answer).
+
 ## [0.3.2] - 2026-12-02
 
 ### Changed
