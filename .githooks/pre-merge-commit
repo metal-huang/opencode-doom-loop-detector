@@ -1,0 +1,12 @@
+#!/bin/sh
+# gate-managed-hook: v1
+# @gate-source: fullstack-baseline-setup/templates/common/githooks/pre-merge-commit@v0.7.0
+set -eu
+
+# Close the git merge bypass gap by delegating to the managed pre-commit hook
+HOOK_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ ! -f "$HOOK_DIR/pre-commit" ]; then
+  echo "[gate:pre-merge-commit] missing sibling pre-commit hook in $HOOK_DIR" >&2
+  exit 1
+fi
+exec sh "$HOOK_DIR/pre-commit" "$@"

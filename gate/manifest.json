@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "spec_version": "0.7.0",
+  "skill_version": "0.7.0",
+  "profile": "publishable-cli-plugin",
+  "distribution": "managed-vendoring",
+  "managed_modules": [
+    {
+      "id": "hooks-guard",
+      "path": "gate/hooks_guard.mjs",
+      "template": "node/hooks_guard.mjs",
+      "source": "fullstack-baseline-setup/templates/node/hooks_guard.mjs@v0.7.0",
+      "version": "0.7.0",
+      "tier": "required",
+      "sha256": "bd57dbb63ccc49fb9dc1b3f43f3788a06b07f7dcd4f7a2bf2bf70de393a6a647",
+      "selftest_cmd": [
+        "node",
+        "gate/hooks_guard.mjs",
+        "--selftest"
+      ]
+    },
+    {
+      "id": "doc-links",
+      "path": "gate/doc_links.mjs",
+      "template": "node/doc_links.mjs",
+      "source": "fullstack-baseline-setup/templates/node/doc_links.mjs@v0.7.0",
+      "version": "0.7.0",
+      "tier": "required",
+      "sha256": "da525caaca303991db6370a96d1502b0f6440115e8601c890c4ce9d8efa86f76",
+      "selftest_cmd": [
+        "node",
+        "gate/doc_links.mjs",
+        "--selftest"
+      ]
+    },
+    {
+      "id": "allow-expiry",
+      "path": "gate/allow_expiry.mjs",
+      "template": "node/allow_expiry.mjs",
+      "source": "fullstack-baseline-setup/templates/node/allow_expiry.mjs@v0.7.0",
+      "version": "0.7.0",
+      "tier": "required",
+      "sha256": "54ffdbcaae0b07c68479068a9a7f143e413935a369b2be2cf10b52c905ad658d",
+      "selftest_cmd": [
+        "node",
+        "gate/allow_expiry.mjs",
+        "--selftest"
+      ]
+    }
+  ],
+  "baselines": [],
+  "hooks": {
+    "mode": "githooks-path",
+    "path": ".githooks",
+    "managed": [
+      "pre-commit",
+      "pre-merge-commit"
+    ]
+  }
+}

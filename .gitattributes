@@ -1,0 +1,10 @@
+# Enforce strict LF across hooks, scripts, source, docs, and config
+* text=auto eol=lf
+.githooks/* text eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
