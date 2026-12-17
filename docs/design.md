@@ -40,6 +40,16 @@ Soft warnings are separate from tool results. The after hook calls `session.synt
 
 Detection costs about 0.1 ms per tool call on a real 199-call incident corpus and performs no I/O. Permission evaluation additionally reads agent rules, current-session rules, and plugin KV, and always replies write project-scoped KV. No runtime dependencies exist beyond the opencode plugin/schema packages and Effect. Detector memory is bounded: LRU caps on the signature, unobserved and failure maps (4096 each), a 10k FIFO store of fixed 16-char line hashes (lines up to 64KB run full volatile-token normalization and full `fnv64` hashing with zero dropped middle; lines above 64KB skip regex to avoid multi-MB intermediate string allocations and use a BigInt-free 64-bit full-line hash over raw text so middle changes remain observable and identical huge lines are still caught), a 48-hash cycle window per session, a 1,024-entry pending-inbox provenance map (cleared on delivery, cancellation, or session deletion), and a 64-session LRU cache. Pending permission request IDs are retained only until a reply or session deletion; durable approvals live in KV. After a restart, state is rebuilt from durable session history (fold). The fold still strips pre-0.3 warnings embedded in completed tool content or appended to failure messages, including the legacy A=3 warning, so upgrading does not corrupt reconstructed streaks. Host image handling is a declared uncertainty: opencode may rewrite image file parts after `execute.after` (`normalizeImages`) or during `media_blob` hydration, so the live hook and a later fold can hash slightly different file parts and lose or add one A tick. This is inferred from host behavior, not reproduced in this package.
 
+## Logging
+
+Interventions are logged through the host's Effect logger with lowercase messages and structured fields (`sessionID`, `tool`, `signal`, `sigHash`, plus `resource` for permission prompts):
+
+- **info**: successful synthetic deliveries and permission checks/allowed results.
+- **debug**: interruptions.
+- **warn**: failed synthetic deliveries, denials, typed failures, plain defects, sticky circuit blocks, and state-restore failures.
+
+Warning text, tool input, commands, file content, URIs, tool output, `CorrectedError` feedback, and host reason text are never included as log fields. Typed permission failures log only the error tag; plain permission defects may include the cause. Because the assert result itself cannot distinguish "once" from "always", result logs state only that the request was allowed; persistence relies on permission events instead.
+
 ## Links
 
 - Upstream issue: https://github.com/anomalyco/opencode/issues/59339
