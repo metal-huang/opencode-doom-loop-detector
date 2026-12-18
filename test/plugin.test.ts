@@ -1390,6 +1390,21 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.asserted[0]?.resources).toEqual([`edit:${sig}:c`])
   })
 
+  it("rebuilds the failure streak from history at step end and trips the circuit", async () => {
+    const storage = new Map<string, unknown>()
+    const input = { filePath: "a.ts", oldString: "missing" }
+    const history = Array.from({ length: 6 }, (_, i) =>
+      makeHistoryError(`rebuild_${i}`, "edit", input, "String not found"),
+    )
+    const h = await run({ history, storage })
+    await Effect.runPromise(
+      h.publish({ type: "session.step.ended", data: { sessionID, files: [] } } as unknown as TestEvent),
+    )
+    await settleEvents()
+    expect(h.interrupts()).toBe(1)
+    expect(storage.get(`circuit:${sessionID}`)).toBe(true)
+  })
+
   it("evicts the least recently touched session past the cap and re-folds it from history", async () => {
     const sesA = "ses_lru_a"
     const sesB = "ses_lru_b"

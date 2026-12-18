@@ -531,9 +531,24 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
             mutate(sessionID, DoomLoopDetector.userMessage)
             return
           }
-          if (event.type === "session.step.ended") {
-            if (event.data.files === undefined || event.data.files.length === 0) return
-            mutate(sessionID, DoomLoopDetector.filesChanged)
+          if (event.type === "session.step.ended" || event.type === "session.execution.failed") {
+            // Rebuild state from durable history at step end: in-memory streaks can be reset by
+            // synthetic user messages while the failures stay in history. If the rebuilt failure
+            // streak already reached the block threshold, trip the circuit and stop the session.
+            sessions.delete(sessionID)
+            const entry = yield* Effect.promise(() => session(sessionID))
+            const worst = Math.max(0, ...Array.from(entry.state.failures.values(), (f) => f.streak))
+            if (worst >= DoomLoopDetector.C_BLOCK && !entry.state.circuitBroken) {
+              entry.state.circuitBroken = true
+              yield* ctx.storage.set(circuitKey(sessionID), true).pipe(Effect.ignore)
+              yield* Effect.logWarning("doom loop failure streak rebuilt from history; interrupting session", {
+                sessionID,
+                worst,
+              })
+              yield* ctx.session.interrupt({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
+            }
+            if (event.type === "session.step.ended" && event.data.files !== undefined && event.data.files.length > 0)
+              mutate(sessionID, DoomLoopDetector.filesChanged)
             return
           }
           if (event.type === "session.compaction.ended") {
