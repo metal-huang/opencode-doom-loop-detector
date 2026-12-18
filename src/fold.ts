@@ -49,8 +49,8 @@ export function fold(state: DoomLoopDetector.SessionState, messages: ReadonlyArr
         )
           continue
         // A legacy C warning rides the persisted error message; strip it so the failure hash
-        // matches what live accounted. recordFailed excludes argument-validation rejections via
-        // the same message prefix the live path matches on.
+        // matches what live accounted. Argument-validation rejections carry the prefix the live
+        // path matches on and count toward the same per-signature failure streak.
         const suffix = DoomLoopDetector.injectedFailureSuffix(part.name)
         const message = part.state.error.message
         const errorText = message.endsWith(suffix) ? message.slice(0, -suffix.length) : message

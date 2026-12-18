@@ -463,8 +463,9 @@ export interface Failed {
   readonly tool: string
   readonly sigHash: string
   readonly errorText: string
-  // Argument-validation rejections that never executed do not count (OpenClaw argument-validation
-  // semantics); the model must be free to fix its arguments.
+  // Argument-validation rejections (tool never executed) count like other failures. Streaks are
+  // keyed by signature + identical normalized error, so fixing the arguments (new signature or new
+  // error) resets the streak, while repeating the identical malformed call accrues it.
   readonly validation: boolean
 }
 
@@ -474,7 +475,6 @@ export interface Failed {
 // successes of other tools deliberately do not reset it.
 export function recordFailed(current: SessionState, call: Failed): string | undefined {
   clearCycle(current)
-  if (call.validation) return undefined
   const failureHash = fnv64(normalizeVolatile(call.errorText))
   const previous = current.failures.get(call.sigHash)
   const entry: FailureEntry =

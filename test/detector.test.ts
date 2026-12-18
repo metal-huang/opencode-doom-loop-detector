@@ -685,17 +685,23 @@ describe("doom loop detector", () => {
       expect(state.failures.has(sig)).toBe(false)
     })
 
-    it("never counts argument-validation failures", () => {
+    it("counts identical argument-validation repeats; fixing arguments resets", () => {
       const state = DoomLoopDetector.state()
-      for (let i = 0; i < 8; i++) {
-        DoomLoopDetector.recordFailed(state, {
-          tool: "edit",
-          sigHash: DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "x" }),
-          errorText: 'Invalid arguments for tool "edit":\nmissing oldString',
-          validation: true,
-        })
-      }
-      expect(state.failures.size).toBe(0)
+      const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "x" })
+      const errorText = 'Invalid arguments for tool "edit":\nmissing oldString'
+      const fail = (sigHash: string) =>
+        DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash, errorText, validation: true })
+      fail(sig)
+      fail(sig)
+      fail(sig)
+      expect(state.failures.get(sig)?.streak).toBe(3)
+      // Fixing the arguments changes the signature: the new call starts its own streak at 1.
+      const fixed = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "y" })
+      fail(fixed)
+      expect(state.failures.get(fixed)?.streak).toBe(1)
+      // The fourth identical malformed call reaches the C warning.
+      expect(fail(sig)).toBeDefined()
+      expect(state.failures.get(sig)?.streak).toBe(4)
     })
   })
 
