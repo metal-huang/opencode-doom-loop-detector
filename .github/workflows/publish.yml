@@ -19,12 +19,19 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
       - name: Install npm (Trusted Publishing requires npm >= 11.5)
         run: npm install --global npm@latest
 
-      - run: bun install
-      - run: bun run build
-      - run: bun test
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - run: pnpm test
 
       - name: Check the tag matches package.json
         run: |

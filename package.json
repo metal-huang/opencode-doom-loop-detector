@@ -4,6 +4,7 @@
   "description": "Doom-loop detection for opencode v2: catches repeated tool-call loops (consecutive, periodic rotation, failure streaks) and stops them through the existing doom_loop permission ask.",
   "type": "module",
   "license": "MIT",
+  "packageManager": "pnpm@11.1.3",
   "repository": "github:metal-huang/opencode-doom-loop-detector",
   "main": "./dist/index.js",
   "exports": {
@@ -17,7 +18,7 @@
   ],
   "scripts": {
     "build": "bun build src/index.ts --outfile dist/index.js --external @opencode/plugin --external @opencode/schema --external effect",
-    "prepack": "bun run build",
+    "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

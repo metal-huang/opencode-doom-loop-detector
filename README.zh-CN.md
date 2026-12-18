@@ -62,9 +62,10 @@ opencode plugin add opencode-doom-loop-detector
 ## 开发与测试
 
 ```bash
-bun test
-bun run typecheck
-bun run build
+pnpm install
+pnpm test
+pnpm run typecheck
+pnpm run build
 ```
 
 ## 许可证

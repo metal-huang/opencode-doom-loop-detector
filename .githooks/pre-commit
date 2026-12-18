@@ -6,4 +6,4 @@ git diff --cached --check
 node gate/hooks_guard.mjs
 node gate/doc_links.mjs
 node gate/allow_expiry.mjs src test
-npm test
+pnpm test

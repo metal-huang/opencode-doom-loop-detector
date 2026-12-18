@@ -62,9 +62,10 @@ Full specifications live in `docs/design.md` and are linked directly by topic:
 ## Development
 
 ```bash
-bun test
-bun run typecheck
-bun run build
+pnpm install
+pnpm test
+pnpm run typecheck
+pnpm run build
 ```
 
 ## License
