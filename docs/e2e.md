@@ -66,4 +66,4 @@ For a Signal D short-output cycle check, alternate two successful one-line outpu
 ## Notes
 
 - The npm cache can hold an older build after an update. If the plugin fails to load with "Missing key at default", remove `~/.cache/opencode/npm/opencode-doom-loop-detector@*` and reinstall with `opencode plugin add opencode-doom-loop-detector`.
-- Argument-validation failures (for example a missing `path` argument) are deliberately not counted into signal C.
+- Repeated identical argument-validation failures (same signature and same normalized error, for example a missing `path` argument) count into signal C; fixing the arguments changes the signature or error and resets the streak.
