@@ -11,14 +11,14 @@ opencode v2 currently accepts `doom_loop` in its permission schema, but no built
 Use the CLI:
 
 ```bash
-opencode plugin add opencode-doom-loop-detector
+opencode plugin add opencode-doom-loop-detector@latest
 ```
 
 Or add it directly to `opencode.jsonc` (opencode installs missing npm plugins automatically on startup):
 
 ```jsonc
 {
-  "plugins": ["opencode-doom-loop-detector"]
+  "plugins": ["opencode-doom-loop-detector@latest"]
 }
 ```
 

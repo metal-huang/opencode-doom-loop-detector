@@ -11,14 +11,14 @@ opencode v2 的权限 schema 保留了 `doom_loop` 动作，但当前主线暂�
 使用命令行安装：
 
 ```bash
-opencode plugin add opencode-doom-loop-detector
+opencode plugin add opencode-doom-loop-detector@latest
 ```
 
 或在 `opencode.jsonc` 中直接声明（opencode 启动时会自动安装缺失的 npm 插件）：
 
 ```jsonc
 {
-  "plugins": ["opencode-doom-loop-detector"]
+  "plugins": ["opencode-doom-loop-detector@latest"]
 }
 ```
 
