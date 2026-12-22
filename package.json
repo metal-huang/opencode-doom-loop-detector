@@ -28,8 +28,8 @@
     "effect": "4.0.6"
   },
   "devDependencies": {
-    "@opencode/plugin": "^2.2.5",
-    "@opencode/schema": "^2.2.5",
+    "@opencode/plugin": "2.2.5",
+    "@opencode/schema": "2.2.5",
     "effect": "4.0.6",
     "typescript": "^5.9.0"
   },
