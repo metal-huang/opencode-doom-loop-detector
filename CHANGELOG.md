@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.6] - 2026-12-23
+
+### Fixed
+
+- Repeated identical argument-validation rejections (same signature and same normalized error) now count toward Signal C failure streaks, so a model stuck repeating an unchanged malformed tool call is surfaced via the existing warning and `doom_loop` permission flow; fixing the arguments resets the streak.
+
+### Changed
+
+- Development dependencies (`@opencode/plugin` and `@opencode/schema` devDependencies) pinned to exact `2.2.5` to keep fresh installs and CI typechecks green with `effect@4.0.6`; `peerDependencies` ranges remain `^2.2.5`.
+- Added GitHub Actions CI workflow (`typecheck`, `test`, `build` on push/PR to `main`) and documented `@latest` in README plugin install examples.
+
 ## [0.3.5] - 2026-12-04
 
 ### Fixed
