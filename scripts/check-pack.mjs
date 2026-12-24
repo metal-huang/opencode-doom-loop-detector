@@ -54,9 +54,10 @@ const rawPack =
         cwd: root,
         encoding: 'utf8',
       });
-const packEntries = JSON.parse(rawPack);
-assert.ok(Array.isArray(packEntries) && packEntries.length === 1, 'Expected single npm pack entry');
-const files = packEntries[0].files.map((f) => f.path);
+const packParsed = JSON.parse(rawPack);
+const packEntry = Array.isArray(packParsed) ? packParsed[0] : packParsed;
+assert.ok(packEntry && Array.isArray(packEntry.files), 'Expected npm pack JSON entry with files array');
+const files = packEntry.files.map((f) => f.path);
 
 assert.ok(files.includes('README.md'), 'Tarball must include README.md');
 assert.ok(files.includes('dist/index.js'), 'Tarball must include dist/index.js');

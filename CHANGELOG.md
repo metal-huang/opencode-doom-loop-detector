@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-alpha.2] - 2026-12-25
+
+### Fixed
+
+- Fixed `scripts/check-pack.mjs` to accept both single-object and array JSON outputs from `npm pack --dry-run --json` across npm versions (fixing OIDC release publish on `npm@latest`).
+
 ## [0.4.0-alpha.1] - 2026-12-25
 
 ### Fixed
