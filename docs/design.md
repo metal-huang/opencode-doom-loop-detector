@@ -52,7 +52,9 @@ Warning text, tool input, commands, file content, URIs, tool output, `CorrectedE
 
 ## Links
 
-- Upstream issue: https://github.com/anomalyco/opencode/issues/59339
+- npm package: https://www.npmjs.com/package/opencode-doom-loop-detector
+- Upstream tracking issue: https://github.com/anomalyco/opencode/issues/59339
+- Upstream quantified v2 incident: https://github.com/anomalyco/opencode/issues/61578
 - Upstream PR: https://github.com/anomalyco/opencode/pull/61328
 - Interactive report: https://metal-huang.github.io/opencode/doom-loop-report/
 - Prior-art review of 14 harnesses: https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html

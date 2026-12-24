@@ -1,6 +1,6 @@
 # opencode-doom-loop-detector
 
-English · [中文说明](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/README.zh-CN.md)
+English · [中文说明](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/README.zh-CN.md)
 
 Doom-loop detection plugin for opencode v2. It catches agents stuck repeating tool calls — consecutively, in periodic rotations, or across repeated errors — and pauses execution through opencode's native `doom_loop` permission prompt.
 
@@ -52,12 +52,48 @@ Full specifications live in `docs/design.md` and are linked directly by topic:
 - **Cost, memory bounds & restart recovery**: ~0.1 ms per tool call on a 199-call real incident corpus, zero I/O during detection, bounded LRU maps (4096 signatures, 10k 16-char line hashes, 64 sessions), history-fold state rebuild after restart, and no runtime dependencies beyond `@opencode/plugin`, `@opencode/schema`, and Effect. → [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
 - **Structured logging & redaction**: lowercase Effect logger events with structured metadata (`sessionID`, `tool`, `signal`, `sigHash`, `resource`); raw commands, URIs, tokens, tool output, and user feedback are never logged. → [Logging](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#logging)
 
+## Prior-Art Summary (14 Agent Harnesses)
+
+Before designing this detector, we audited loop handling across 14 agent harnesses at the source level:
+
+- **Adjacent-only counters** (`opencode v1`, `Cline`, `Roo Code`, `crewAI`, `AutoGPT`): any intervening tool call resets the streak, so periodic rotations (`status → diff --stat → diff file`) never trigger.
+- **Short rolling windows or remind-only guards** (`OpenClaw`, `deepseek-harness`): a 30-call window with a 20-call block threshold cannot catch a period-4 rotation (max single-signature streak is 15), while remind-only prompts fail when a model acknowledges the loop and keeps calling tools.
+- **K-period + LLM detectors** (`gemini-cli`): detect rotations, but hard-reset on user messages and add LLM cost, latency, and nondeterminism.
+- **No general tool-loop detector** (`Claude Code`, `Codex` outside goal mode, `pi`): leave arbitrary tool-call loops unhandled at the harness layer.
+- **This plugin**: tracks streaks **per signature** without time windows, gates Signal A on **byte-identical output**, tracks multi-line novelty (Signal B), normalized error streaks (Signal C), and soft short-output cycles (Signal D), runs locally with zero LLM calls, and pauses through native `doom_loop` permission asks.
+
+Full source-level matrix and call-by-call PR replays: [Prior-art review of 14 agent harnesses](https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html).
+
+## FAQ
+
+### Does this replace opencode's built-in `doom_loop`?
+
+No. Upstream `dev` currently has no built-in producer for `doom_loop`, so this standalone package supplies detection through the existing `doom_loop` permission action. If you run a custom source build that already bundles `opencode.doom.loop` (such as PR #61328), host plugin-ID deduplication keeps the built-in plugin active instead. See [Host compatibility](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#host-compatibility).
+
+### Why gate Signal A on byte-identical output instead of only tool input?
+
+Productive loops often repeat the same command (such as running tests after edits) while producing changing output. Requiring byte-identical output ensures real progress never accumulates a streak.
+
+### Why not normalize shell commands with a shell AST parser?
+
+Guessing syntax equivalence across `bash`, PowerShell, and `cmd.exe` risks merging distinct commands and weakens Signal A's exact-input proof contract. Command rewrites are caught on the output side by Signal B instead. See [Detection principle](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#detection-principle).
+
+### What happens after clicking "Allow always"?
+
+On newer hosts with default `doom_loop: ask`, approval persists in host `PermissionSaved`. On older hosts, this plugin persists the exact `(project, resource)` approval in plugin KV, isolated across Signal A, B, C, and the circuit breaker so allowing one polling command does not disable unrelated loop guards. See [Intervention & permissions](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#intervention).
+
+### Can legitimate read–edit–test loops trigger hard blocks?
+
+No for normal changing output. Two known soft-warning-only boundaries are documented: intentional identical polling at `A=3`, and alternating two-file edits with identical 0–2 line receipts at `D=6` (Signal D never hard-blocks or trips the circuit).
+
 ## Reports & Links
 
 - **Incident analysis & call-by-call replays**: https://metal-huang.github.io/opencode/doom-loop-report/
 - **Prior-art review of 14 agent harnesses**: https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html
+- **Upstream tracking issue**: https://github.com/anomalyco/opencode/issues/59339
+- **Upstream quantified v2 incident**: https://github.com/anomalyco/opencode/issues/61578
 - **Upstream PR**: https://github.com/anomalyco/opencode/pull/61328
-- **Full design spec**: [docs/design.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md) · **E2E notes**: [docs/e2e.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md)
+- **Full design spec**: [docs/design.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md) · **E2E notes**: [docs/e2e.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md) · **Security policy**: [SECURITY.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/SECURITY.md)
 
 ## Development
 

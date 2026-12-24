@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+/**
+ * Pre-publish package surface verifier.
+ * Prevents npm from selecting a translated README or publishing incomplete metadata/bundles.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const root = process.cwd();
+const pkgPath = resolve(root, 'package.json');
+const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+
+// 1. Root directory must have exactly one README file: README.md (English)
+const rootReadmes = readdirSync(root).filter((name) => /^readme(\.|$)/i.test(name));
+assert.deepEqual(
+  rootReadmes,
+  ['README.md'],
+  `Repository root must contain only English README.md (found: ${rootReadmes.join(', ') || 'none'}). Put translations under docs/.`,
+);
+
+// 2. README.md must be English and non-empty
+const readmeText = readFileSync(resolve(root, 'README.md'), 'utf8');
+assert.ok(readmeText.length >= 1000, `README.md unexpectedly short (${readmeText.length} chars)`);
+assert.ok(
+  readmeText.startsWith('# opencode-doom-loop-detector'),
+  'README.md must start with "# opencode-doom-loop-detector"',
+);
+assert.ok(
+  /Doom-loop detection plugin for opencode v2/i.test(readmeText.slice(0, 600)),
+  'README.md opening paragraph must be in English',
+);
+
+// 3. Required package metadata for npm / SEO
+assert.ok(pkg.author && (typeof pkg.author === 'string' || pkg.author.name), 'package.json must define author');
+assert.ok(typeof pkg.homepage === 'string' && pkg.homepage.startsWith('https://'), 'package.json must define https homepage');
+assert.ok(
+  pkg.bugs && (typeof pkg.bugs === 'string' || (typeof pkg.bugs.url === 'string' && pkg.bugs.url.startsWith('https://'))),
+  'package.json must define bugs.url',
+);
+
+// 4. Built entrypoint must exist before packing
+assert.ok(existsSync(resolve(root, 'dist/index.js')), 'dist/index.js missing (run build first)');
+
+// 5. Inspect actual npm pack file list (without mutating working tree)
+const rawPack =
+  process.platform === 'win32'
+    ? execFileSync('cmd.exe', ['/d', '/s', '/c', 'npm pack --dry-run --json --ignore-scripts'], {
+        cwd: root,
+        encoding: 'utf8',
+      })
+    : execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+        cwd: root,
+        encoding: 'utf8',
+      });
+const packEntries = JSON.parse(rawPack);
+assert.ok(Array.isArray(packEntries) && packEntries.length === 1, 'Expected single npm pack entry');
+const files = packEntries[0].files.map((f) => f.path);
+
+assert.ok(files.includes('README.md'), 'Tarball must include README.md');
+assert.ok(files.includes('dist/index.js'), 'Tarball must include dist/index.js');
+assert.ok(files.includes('LICENSE'), 'Tarball must include LICENSE');
+const extraReadmes = files.filter((p) => /(^|\/)readme/i.test(p) && p !== 'README.md');
+assert.deepEqual(
+  extraReadmes,
+  [],
+  `Tarball must not contain secondary README files (found: ${extraReadmes.join(', ')})`,
+);
+
+console.log(
+  `[PASS] check-pack: root readme=${rootReadmes[0]}, files=${files.length}, readmeLen=${readmeText.length}, author=${typeof pkg.author === 'string' ? pkg.author : pkg.author.name}`,
+);

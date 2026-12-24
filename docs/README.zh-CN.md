@@ -52,12 +52,48 @@ opencode plugin add opencode-doom-loop-detector@latest
 - **性能开销、内存上限与重启恢复**：在真实 199 次调用事故语料上单次检测约 0.1 ms、检测期零 I/O；内存全有界（4096 签名 LRU、1 万条 16 字符行哈希、64 会话 LRU）；重启后从持久会话历史折叠重建状态；除 `@opencode/plugin`、`@opencode/schema` 与 Effect 外零运行时依赖。→ [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
 - **结构化日志与脱敏**：通过宿主 Effect logger 记录小写结构化日志（`sessionID`、`tool`、`signal`、`sigHash`、`resource`）；绝不记录原始命令、URI、token、工具输出与用户反馈文本。→ [Logging](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#logging)
 
+## 14 个 Agent Harness 横向对比摘要
+
+设计本插件前，我们对 14 个开源/商业 Agent 工具的循环检测机制做了源码级调研：
+
+- **仅比对相邻调用**（`opencode v1`、`Cline`、`Roo Code`、`crewAI`、`AutoGPT`）：只要穿插一次其他工具调用就会清零计数，周期轮换（如 `status → diff --stat → diff file`）永远逃逸。
+- **固定短窗口或仅提醒不拦截**（`OpenClaw`、`deepseek-harness`）：短窗口在周期 4 轮换下难以达到高拦截阈值；而仅注入提醒在模型「嘴上承认循环却继续调用」的事故里拦不住。
+- **周期匹配 + LLM 语义判定**（`gemini-cli`）：能发现轮换，但用户消息会硬清零，且引入 LLM 成本、延迟与不确定性。
+- **无通用工具循环检测**（`Claude Code`、非 goal 模式的 `Codex`、`pi`）：在框架层未处理通用工具调用死循环。
+- **本插件方案**：按签名独立计数、无时间窗口衰减，Signal A 以输出逐字节相同为累计门槛，辅以多行新颖度（B）、归一化失败等价（C）与短输出周期软提醒（D），纯本地零 LLM 依赖，硬拦截统一走原生 `doom_loop` 权限询问。
+
+完整 14 家对比矩阵与搁浅 PR 回放见：[14 个 Agent Harness 同类实现调研](https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html)。
+
+## 常见问题（FAQ）
+
+### 这会替代 opencode 内置的 `doom_loop` 吗？
+
+不会。当前官方 `dev` 主线没有触发 `doom_loop` 的内置代码，本插件负责在原生权限动作上补回检测能力。若你运行的是已内置 `opencode.doom.loop` 的源码构建（例如 PR #61328 分支），宿主按插件 ID 去重时会优先使用内置版本。详见 [宿主兼容性说明](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#host-compatibility)。
+
+### 为什么 Signal A 要以输出逐字节相同为门槛，而不是只看工具入参？
+
+正常的读-改-测循环经常反复运行同一条测试命令，但每次输出都在变化。要求输出逐字节相同才能累计，可以从根上避免误伤正常开发工作流。
+
+### 为什么不做 shell 命令的 AST 语法归一化？
+
+在 `bash`、PowerShell、`cmd.exe` 等不同方言间猜测命令等价容易误合并不同语义的命令，破坏 Signal A 的精确入参契约。命令写法微调由输出侧的 Signal B 兜底捕获。详见 [Detection principle](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#detection-principle)。
+
+### 点了「始终允许（Allow always）」之后会怎样？
+
+在自带 `doom_loop: ask` 默认规则的新版宿主上，授权直接写入宿主 `PermissionSaved`；在旧宿主上，本插件按 `(项目, 精确资源)` 写入插件 KV，且 A/B/C/熔断彼此隔离，放行某条轮询命令不会关闭其他死循环保护。详见 [Intervention & permissions](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#intervention)。
+
+### 正常的读-改-测循环会被误拦截吗？
+
+只要输出在变化就不会累计。目前已明确记录两条仅触发软提醒（永不硬拦截）的边界：有意重复轮询达到 `A=3`，以及双文件交替编辑且返回稳定 0–2 行短回执达到 `D=6`。
+
 ## 报告与链接
 
 - **真实事故分析与逐调用回放**：https://metal-huang.github.io/opencode/doom-loop-report/
 - **14 个 Agent Harness 同类实现调研**：https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html
+- **上游追踪 Issue**：https://github.com/anomalyco/opencode/issues/59339
+- **上游 v2 量化事故报告**：https://github.com/anomalyco/opencode/issues/61578
 - **上游 PR**：https://github.com/anomalyco/opencode/pull/61328
-- **完整设计文档（英文）**：[docs/design.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md) · **E2E 验证记录**：[docs/e2e.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md)
+- **完整设计文档（英文）**：[docs/design.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md) · **E2E 验证记录**：[docs/e2e.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md) · **安全策略**：[SECURITY.md](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/SECURITY.md)
 
 ## 开发与测试
 

@@ -28,3 +28,5 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run build
+      - run: pnpm run check:pack
+      - run: node gate/doc_links.mjs
