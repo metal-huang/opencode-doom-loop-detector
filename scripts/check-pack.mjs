@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = process.cwd();
@@ -43,25 +43,41 @@ assert.ok(
 // 4. Built entrypoint must exist before packing
 assert.ok(existsSync(resolve(root, 'dist/index.js')), 'dist/index.js missing (run build first)');
 
-// 5. Inspect actual npm pack file list (without mutating working tree)
-const rawPack =
-  process.platform === 'win32'
-    ? execFileSync('cmd.exe', ['/d', '/s', '/c', 'npm pack --dry-run --json --ignore-scripts'], {
-        cwd: root,
-        encoding: 'utf8',
-      })
-    : execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-        cwd: root,
-        encoding: 'utf8',
-      });
-const packParsed = JSON.parse(rawPack);
-const packEntry = Array.isArray(packParsed) ? packParsed[0] : packParsed;
-assert.ok(packEntry && Array.isArray(packEntry.files), 'Expected npm pack JSON entry with files array');
-const files = packEntry.files.map((f) => f.path);
+// 5. Create a real tarball in a temporary directory and inspect its exact entries via tar
+const packDirName = `.tmp-check-pack-${process.pid}`;
+const packDir = resolve(root, packDirName);
+mkdirSync(packDir, { recursive: true });
+let files = [];
+try {
+  if (process.platform === 'win32') {
+    execFileSync('cmd.exe', ['/d', '/s', '/c', `npm pack --ignore-scripts --pack-destination ${packDirName}`], {
+      cwd: root,
+      stdio: 'pipe',
+    });
+  } else {
+    execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', packDirName], {
+      cwd: root,
+      stdio: 'pipe',
+    });
+  }
 
-assert.ok(files.includes('README.md'), 'Tarball must include README.md');
+  const tarballs = readdirSync(packDir).filter((name) => name.endsWith('.tgz'));
+  assert.equal(tarballs.length, 1, `Expected 1 tarball in ${packDir}, found ${tarballs.length}`);
+  const tgzPath = resolve(packDir, tarballs[0]);
+
+  const tarList = execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' });
+  files = tarList
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^package\//, ''))
+    .filter(Boolean);
+} finally {
+  rmSync(packDir, { recursive: true, force: true });
+}
+
+assert.ok(files.includes('README.md'), `Tarball must include README.md (got: ${files.join(', ')})`);
 assert.ok(files.includes('dist/index.js'), 'Tarball must include dist/index.js');
 assert.ok(files.includes('LICENSE'), 'Tarball must include LICENSE');
+assert.ok(files.includes('package.json'), 'Tarball must include package.json');
 const extraReadmes = files.filter((p) => /(^|\/)readme/i.test(p) && p !== 'README.md');
 assert.deepEqual(
   extraReadmes,

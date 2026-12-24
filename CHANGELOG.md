@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-alpha.3] - 2026-12-25
+
+### Fixed
+
+- Updated `scripts/check-pack.mjs` to inspect the real packed `.tgz` archive entries directly via `tar -tzf`, eliminating cross-version `npm pack --json` schema mismatches in release CI.
+
 ## [0.4.0-alpha.2] - 2026-12-25
 
 ### Fixed
