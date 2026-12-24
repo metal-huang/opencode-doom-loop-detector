@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0-alpha.0] - 2026-12-24
+
+### Added
+
+- Automated real-host local E2E harness (`scripts/e2e.ts`, runnable via `pnpm run test:e2e`) covering Signal A baseline, Signal C baseline, Signal C 3-segment cross-turn sliding window, Signal C eviction boundary, Signal D short-output cycle, and Signal C repeated argument-validation failures against a local `opencode serve` process, plus repository `AGENTS.md` progressive reference map.
+
+### Changed
+
+- Signal C failure equivalence now accumulates across the current and previous two user-turn model-output segments instead of resetting on every user message, preventing unmarked Auto-resume `type: "user"` continuations from laundering repeated failures. A changed normalized error restarts the signature's window; same-signature success clears only that signature and workspace file changes clear all C windows.
+- Folded and live user-message deliveries are deduplicated by a bounded per-session ID set, so replayed deliveries do not advance or trim the C window twice; user messages still reset A/B/D and re-arm the circuit.
+
 ## [0.3.6] - 2026-12-23
 
 ### Fixed

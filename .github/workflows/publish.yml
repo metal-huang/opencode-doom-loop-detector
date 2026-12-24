@@ -36,22 +36,39 @@ jobs:
       - name: Check the tag matches package.json
         run: |
           PKG=$(node -p "require('./package.json').version")
-          if [ "$PKG" != "${GITHUB_REF_NAME#v}" ]; then
+          VER="${GITHUB_REF_NAME#v}"
+          if [ "$PKG" != "$VER" ]; then
             echo "version mismatch: package.json=$PKG tag=${GITHUB_REF_NAME}"
             exit 1
           fi
 
       - name: Publish to npm (OIDC Trusted Publishing, no token)
         run: |
-          if npm view "opencode-doom-loop-detector@$PKG" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
-            echo "already published: $PKG"
+          VER="${GITHUB_REF_NAME#v}"
+          case "$VER" in
+            *-alpha.*) DIST_TAG="alpha" ;;
+            *-alpha) DIST_TAG="alpha" ;;
+            *-beta.*) DIST_TAG="beta" ;;
+            *-beta) DIST_TAG="beta" ;;
+            *-rc.*) DIST_TAG="rc" ;;
+            *-rc) DIST_TAG="rc" ;;
+            *-*) DIST_TAG="next" ;;
+            *) DIST_TAG="latest" ;;
+          esac
+          if npm view "opencode-doom-loop-detector@$VER" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "already published: $VER"
             exit 0
           fi
-          npm publish --registry=https://registry.npmjs.org --access public --provenance
-        env:
-          PKG: ${{ github.ref_name }}
+          echo "Publishing $VER to npm dist-tag: $DIST_TAG"
+          npm publish --registry=https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
 
       - name: Create the GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          ARGS=(--generate-notes --verify-tag)
+          case "$VER" in
+            *-*) ARGS+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "${ARGS[@]}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
