@@ -1017,7 +1017,7 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.logs.some((log) => log.message[0] === "sticky doom loop circuit blocked the call")).toBe(false)
   })
 
-  it("resets A and C when a real user message is delivered", async () => {
+  it("resets A but retains C across a delivered user message", async () => {
     const deferred = Promise.withResolvers<void>()
     const userEvents = [
       {
@@ -1055,8 +1055,11 @@ describe("doom loop plugin (standalone)", () => {
     await new Promise((resolve) => setTimeout(resolve, 200))
     const exit = await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "u_7"))))
     expect(Exit.isSuccess(exit)).toBe(true)
+    // Signal C survives the user-turn boundary: the sixth failure was already accounted before
+    // delivery, so the next identical emission is challenged through the existing doom_loop ask.
     await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", failureInput, "u_error_7"))))
-    expect(h.asserted).toHaveLength(0)
+    expect(h.asserted).toHaveLength(1)
+    expect(h.asserted[0]?.resources[0]).toContain(":c")
   })
 
   it("does not reset A or C when a synthetic inbox message is enqueued and delivered", async () => {
@@ -1276,8 +1279,11 @@ describe("doom loop plugin (standalone)", () => {
       } as unknown as TestEvent),
     )
     await settleEvents()
+    // The history fold has already accounted the same user ID, so live delivery must not advance
+    // the turn again. A's rebuilt streak remains at six and the next emission is Signal A.
     await Effect.runPromise(Effect.exit(hEvict.before(beforeEvent("shell", input, "evc_7"))))
-    expect(hEvict.asserted).toHaveLength(0)
+    expect(hEvict.asserted).toHaveLength(1)
+    expect(hEvict.asserted[0]?.resources[0]).toBe(`shell:${DoomLoopDetector.signature("shell", input)}`)
 
     // Failing session.context on an unknown inboxID logs WARN and skips reset.
     const failStorage = new Map<string, unknown>([[`circuit:${sessionID}`, true]])
@@ -1388,6 +1394,83 @@ describe("doom loop plugin (standalone)", () => {
     expect(h.asserted).toHaveLength(1)
     const sig = DoomLoopDetector.signature("edit", input)
     expect(h.asserted[0]?.resources).toEqual([`edit:${sig}:c`])
+  })
+
+  it("folds the same three-segment C window across user history and challenges the next retry", async () => {
+    const input = { filePath: "a.ts", oldString: "missing" }
+    const user = (id: string) => ({ id, type: "user", text: "continue" }) as unknown as SessionMessage.Info
+    const batch = (segment: number) =>
+      Array.from({ length: 3 }, (_, i) => makeHistoryError(`fold_window_${segment}_${i}`, "edit", input, "String not found"))
+    // Segment 0 precedes user 1; segments 1 and 2 sit between users 1..2 and 2..3. The latest
+    // compaction view preserves those three segments exactly as the live window does.
+    const history = [...batch(0), user("fold_window_user_1"), ...batch(1), user("fold_window_user_2"), ...batch(2)]
+    const h = await run({ history })
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", input, "fold_window_live_1"))))
+    expect(h.asserted).toHaveLength(1)
+    const sig = DoomLoopDetector.signature("edit", input)
+    expect(h.asserted[0]?.resources).toEqual([`edit:${sig}:c`])
+  })
+
+  it("folds user-history eviction without resurrecting segment 0", async () => {
+    const input = { filePath: "a.ts", oldString: "missing" }
+    const user = (id: string) => ({ id, type: "user", text: "continue" }) as unknown as SessionMessage.Info
+    const history = [
+      ...Array.from({ length: 3 }, (_, i) => makeHistoryError(`fold_evict_${i}`, "edit", input, "String not found")),
+      user("fold_evict_user_1"),
+      user("fold_evict_user_2"),
+      user("fold_evict_user_3"),
+    ]
+    const h = await run({ history })
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", input, "fold_evict_live_1"))))
+    expect(h.asserted).toHaveLength(0)
+  })
+
+  it("advances from folded history when a new live user message arrives", async () => {
+    const input = { filePath: "a.ts", oldString: "missing" }
+    const user = (id: string) => ({ id, type: "user", text: "continue" }) as unknown as SessionMessage.Info
+    const history = [
+      ...Array.from({ length: 3 }, (_, i) => makeHistoryError(`fold_then_live_${i}`, "edit", input, "String not found")),
+      user("fold_then_live_user_1"),
+    ]
+    const h = await run({ history })
+    const events = [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "fold_then_live_user_2",
+          sessionID,
+          item: { type: "user", payload: { text: "continue" }, delivery: "queue" },
+        },
+      },
+      {
+        type: "session.inbox.delivered",
+        data: { inboxID: "fold_then_live_user_2", sessionID },
+      },
+    ]
+    for (const event of events) await Effect.runPromise(h.publish(event as unknown as TestEvent))
+    await settleEvents()
+    await Effect.runPromise(h.before(beforeEvent("edit", input, "fold_then_live_call_1")))
+    await Effect.runPromise(h.after(errorEvent("edit", input, "fold_then_live_call_1", new Tool.Error({ message: "String not found" }))))
+    const user3 = [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          inboxID: "fold_then_live_user_3",
+          sessionID,
+          item: { type: "user", payload: { text: "continue" }, delivery: "queue" },
+        },
+      },
+      {
+        type: "session.inbox.delivered",
+        data: { inboxID: "fold_then_live_user_3", sessionID },
+      },
+    ]
+    for (const event of user3) await Effect.runPromise(h.publish(event as unknown as TestEvent))
+    await settleEvents()
+    // Fold had segment 0 (3 failures) + user 1. Live user 2 preserved that segment and added one
+    // failure; live user 3 evicts segment 0, leaving only the new failure and no C assert.
+    await Effect.runPromise(Effect.exit(h.before(beforeEvent("edit", input, "fold_then_live_call_2"))))
+    expect(h.asserted).toHaveLength(0)
   })
 
   it("evicts the least recently touched session past the cap and re-folds it from history", async () => {

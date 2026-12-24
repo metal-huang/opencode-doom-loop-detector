@@ -86,7 +86,7 @@ describe("doom loop detector", () => {
       expect(state.bStreak).toBe(0)
       expect(state.lines.order).toEqual([])
       // C saw six different failure identities: the streak never climbs past 1.
-      expect([...state.failures.values()].every((entry) => entry.streak === 1)).toBe(true)
+      expect([...state.failures.values()].every((entry) => DoomLoopDetector.failureStreak(entry) === 1)).toBe(true)
     })
 
     it("asks rather than hard-refuses for user-requested polling (corpus §2.1)", () => {
@@ -521,14 +521,14 @@ describe("doom loop detector", () => {
       }
       expect(state.lines.order).toHaveLength(2001)
       state.signatures.set("sig-a", { lastOutputHash: "h", streak: 5 })
-      state.failures.set("sig-c", { lastFailureHash: "h", streak: 4 })
+      state.failures.set("sig-c", { lastFailureHash: "h", buckets: [{ turn: 0, count: 4 }] })
       DoomLoopDetector.tighten(state)
       expect(state.lines.order).toHaveLength(1000)
       expect(state.lines.set.has(DoomLoopDetector.fnv64("tight0a"))).toBe(false)
       expect(state.lines.set.has(DoomLoopDetector.fnv64("tight666c"))).toBe(true)
       // The execution-end sweep must not delete A/C counters.
       expect(state.signatures.get("sig-a")).toEqual({ lastOutputHash: "h", streak: 5 })
-      expect(state.failures.get("sig-c")).toEqual({ lastFailureHash: "h", streak: 4 })
+      expect(state.failures.get("sig-c")).toEqual({ lastFailureHash: "h", buckets: [{ turn: 0, count: 4 }] })
     })
   })
 
@@ -664,7 +664,7 @@ describe("doom loop detector", () => {
           validation: false,
         })
       }
-      expect(state.failures.get(sig)?.streak).toBe(5)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(5)
     })
 
     it("survives interleaved successes of other tools and clears on same-tool success", () => {
@@ -680,7 +680,7 @@ describe("doom loop detector", () => {
         })
       }
       // retry-then-read: successful reads of other files must not launder the failing edit.
-      expect(state.failures.get(sig)?.streak).toBe(3)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
       DoomLoopDetector.recordCompleted(state, { tool: "edit", sigHash: sig, text: "ok" })
       expect(state.failures.has(sig)).toBe(false)
     })
@@ -694,14 +694,155 @@ describe("doom loop detector", () => {
       fail(sig)
       fail(sig)
       fail(sig)
-      expect(state.failures.get(sig)?.streak).toBe(3)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
       // Fixing the arguments changes the signature: the new call starts its own streak at 1.
       const fixed = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "y" })
       fail(fixed)
-      expect(state.failures.get(fixed)?.streak).toBe(1)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(fixed))).toBe(1)
       // The fourth identical malformed call reaches the C warning.
       expect(fail(sig)).toBeDefined()
-      expect(state.failures.get(sig)?.streak).toBe(4)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(4)
+    })
+
+    it("accumulates identical failures across a user-turn boundary", () => {
+      const state = DoomLoopDetector.state()
+      const input = { filePath: "a.ts", oldString: "missing" }
+      const sig = DoomLoopDetector.signature("edit", input)
+      const fail = (id: string) => {
+        const verdict = DoomLoopDetector.beforeCall(state, { tool: "edit", sigHash: sig, messageID: id })
+        DoomLoopDetector.recordFailed(state, {
+          tool: "edit",
+          sigHash: sig,
+          errorText: "String not found",
+          validation: false,
+        })
+        return verdict
+      }
+      // Segment 0 precedes user message 1.
+      for (let i = 0; i < 5; i++) fail(`window_a_${i}`)
+      DoomLoopDetector.userMessage(state)
+      expect(state.turnIndex).toBe(1)
+      // Segment 1 follows user message 1. Accounting the sixth failure brings the window to six;
+      // the next (seventh) emission is challenged through C's existing doom_loop ask.
+      expect(fail("window_b_0").kind).toBe("pass")
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(6)
+      const challenged = fail("window_b_1")
+      expect(challenged.kind).toBe("assert")
+      expect(challenged.kind === "assert" && challenged.signal).toBe("c")
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(7)
+    })
+
+    it("keeps exactly three segments and evicts segment 0 when user message 3 arrives", () => {
+      const state = DoomLoopDetector.state()
+      const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "missing" })
+      const fail = () =>
+        DoomLoopDetector.recordFailed(state, {
+          tool: "edit",
+          sigHash: sig,
+          errorText: "String not found",
+          validation: false,
+        })
+      // Segment 0 (before user 1), segment 1 (user 1..2), segment 2 (user 2..3).
+      for (let i = 0; i < 3; i++) fail()
+      DoomLoopDetector.userMessage(state)
+      for (let i = 0; i < 3; i++) fail()
+      DoomLoopDetector.userMessage(state)
+      for (let i = 0; i < 3; i++) fail()
+      expect(state.turnIndex).toBe(2)
+      expect(state.failures.get(sig)?.buckets).toEqual([
+        { turn: 0, count: 3 },
+        { turn: 1, count: 3 },
+        { turn: 2, count: 3 },
+      ])
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(9)
+      // User 3 starts segment 3 and evicts segment 0: the active window is now segments 1..3.
+      DoomLoopDetector.userMessage(state)
+      expect(state.failures.get(sig)?.buckets.map((bucket) => bucket.turn)).toEqual([1, 2])
+      // User 4 starts segment 4 and evicts segment 1: the active window is now segments 2..4.
+      DoomLoopDetector.userMessage(state)
+      expect(state.failures.get(sig)?.buckets.map((bucket) => bucket.turn)).toEqual([2])
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
+    })
+
+    it("same user message ID is idempotent across fold and live delivery", () => {
+      const state = DoomLoopDetector.state()
+      const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "missing" })
+      for (let i = 0; i < 3; i++) {
+        DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText: "String not found", validation: false })
+      }
+      DoomLoopDetector.userMessage(state, "user_1")
+      for (let i = 0; i < 3; i++) {
+        DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText: "String not found", validation: false })
+      }
+      DoomLoopDetector.userMessage(state, "user_2")
+      expect(state.turnIndex).toBe(2)
+      expect(state.failures.get(sig)?.buckets).toEqual([
+        { turn: 0, count: 3 },
+        { turn: 1, count: 3 },
+      ])
+      // A late duplicate delivery never rewinds the window, but still re-arms a stale KV circuit.
+      state.circuitBroken = true
+      state.bStreak = 7
+      state.cycleWindow = ["preserved-cycle"]
+      state.cycleAlerted = true
+      DoomLoopDetector.userMessage(state, "user_2")
+      expect(state.circuitBroken).toBe(false)
+      expect(state.bStreak).toBe(7)
+      expect(state.cycleWindow).toEqual(["preserved-cycle"])
+      expect(state.cycleAlerted).toBe(true)
+      expect(state.turnIndex).toBe(2)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(6)
+      DoomLoopDetector.userMessage(state, "user_3")
+      expect(state.turnIndex).toBe(3)
+      expect(state.failures.get(sig)?.buckets).toEqual([{ turn: 1, count: 3 }])
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
+    })
+
+    it("bounds seen user IDs at 1024 and only forgets the oldest dedup entry", () => {
+      const state = DoomLoopDetector.state()
+      for (let i = 0; i < 1_025; i++) DoomLoopDetector.userMessage(state, `seen_${i}`)
+      expect(state.seenUserMessageIDs.size).toBe(1_024)
+      expect(state.seenUserMessageIDs.has("seen_0")).toBe(false)
+      expect(state.seenUserMessageIDs.has("seen_1")).toBe(true)
+      expect(state.seenUserMessageIDs.has("seen_1024")).toBe(true)
+      // The oldest ID is forgotten only after the bounded set overflows; newer duplicates stay
+      // idempotent. Replaying that ancient event is the documented bounded-memory trade-off.
+      DoomLoopDetector.userMessage(state, "seen_1024")
+      expect(state.turnIndex).toBe(1_025)
+    })
+
+    it("ignores multiple late historical user IDs without replaying their turns", () => {
+      const state = DoomLoopDetector.state()
+      const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts" })
+      DoomLoopDetector.userMessage(state, "u1")
+      DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText: "boom", validation: false })
+      DoomLoopDetector.userMessage(state, "u2")
+      DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText: "boom", validation: false })
+      expect(state.turnIndex).toBe(2)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(2)
+      // Fold saw both; two queued delivered events now arrive late in their original order.
+      DoomLoopDetector.userMessage(state, "u1")
+      DoomLoopDetector.userMessage(state, "u2")
+      expect(state.turnIndex).toBe(2)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(2)
+    })
+
+    it("restarts a signature's window when its normalized error changes", () => {
+      const state = DoomLoopDetector.state()
+      const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts" })
+      const fail = (errorText: string) =>
+        DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText, validation: false })
+      fail("missing oldString")
+      fail("missing oldString")
+      fail("missing oldString")
+      DoomLoopDetector.userMessage(state)
+      fail("permission denied")
+      const entry = state.failures.get(sig)
+      expect(entry?.buckets).toEqual([{ turn: 1, count: 1 }])
+      expect(DoomLoopDetector.failureStreak(entry)).toBe(1)
+      fail("permission denied")
+      fail("permission denied")
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
     })
   })
 
@@ -724,14 +865,14 @@ describe("doom loop detector", () => {
       expect(state.lines.order).toEqual([])
       expect(state.bStreak).toBe(0)
       // C intentionally survives compaction: failure equivalence does not depend on context.
-      expect(state.failures.get(sig)?.streak).toBe(4)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(4)
       // The kept hash makes the first post-compaction repeat a soft boundary (streak 1, not 2).
       DoomLoopDetector.beforeCall(state, { tool: "shell", sigHash: sig, messageID: "co_5" })
       DoomLoopDetector.recordCompleted(state, { tool: "shell", sigHash: sig, text: out })
       expect(state.signatures.get(sig)?.streak).toBe(1)
     })
 
-    it("user messages reset A/C counters and re-arm the breaker", () => {
+    it("user messages reset A, B and D, re-arm the breaker, and slide C by one segment", () => {
       const state = DoomLoopDetector.state()
       const sig = DoomLoopDetector.signature("grep", { pattern: "TODO" })
       for (let i = 0; i < 5; i++) {
@@ -739,15 +880,27 @@ describe("doom loop detector", () => {
         DoomLoopDetector.recordCompleted(state, { tool: "grep", sigHash: sig, text: "a:1\nb:2\nc:3" })
       }
       DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash: sig, errorText: "boom", validation: false })
+      state.bStreak = 7
+      state.cycleWindow = ["old-cycle"]
+      state.cycleAlerted = true
+      state.circuitBroken = true
+      state.highTierPrompted = true
+      state.emitted = { messageID: "same-message", counts: new Map([[sig, 3]]) }
       DoomLoopDetector.userMessage(state)
-      // Per-turn scoping: a new user message opens a fresh observation window for A and C too,
-      // so a periodic legitimate re-check cannot accumulate into a block over days.
+      // A/B/D and the breaker open a fresh observation window. Signal C instead advances from
+      // segment 0 to segment 1 and retains its recent failures across the user-turn boundary.
       expect(state.signatures.has(sig)).toBe(false)
-      expect(state.failures.has(sig)).toBe(false)
+      expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(1)
+      expect(state.turnIndex).toBe(1)
       expect(state.bStreak).toBe(0)
+      expect(state.cycleWindow).toEqual([])
+      expect(state.cycleAlerted).toBe(false)
+      expect(state.circuitBroken).toBe(false)
+      expect(state.highTierPrompted).toBe(true)
+      expect(state.emitted).toEqual({ messageID: "same-message", counts: new Map([[sig, 3]]) })
     })
 
-    it("file changes clear bStreak but never touch A or C", () => {
+    it("file changes clear bStreak and all C windows but never touch A", () => {
       const state = DoomLoopDetector.state()
       const sig = DoomLoopDetector.signature("shell", { command: "git status" })
       for (let i = 0; i < 3; i++) {
@@ -759,7 +912,7 @@ describe("doom loop detector", () => {
       DoomLoopDetector.filesChanged(state)
       expect(state.bStreak).toBe(0)
       expect(state.signatures.get(sig)?.streak).toBe(3)
-      expect(state.failures.get(sig)?.streak).toBe(1)
+      expect(state.failures.has(sig)).toBe(false)
     })
   })
 
