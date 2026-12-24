@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0-alpha.1] - 2026-12-25
+
+### Fixed
+
+- Moved the Chinese README from repository root (`README.zh-CN.md`) to `docs/README.zh-CN.md` so npm consistently selects the English `README.md` as `readmeFilename`, and added a pre-publish package surface check (`scripts/check-pack.mjs`) to CI and release workflows.
+
+### Added
+
+- Explicit `author`, `homepage`, and `bugs` metadata in `package.json`, a `SECURITY.md` policy, and English/Chinese README FAQ, 14-harness prior-art summary, and upstream issue links (`#59339`, `#61578`).
+
 ## [0.4.0-alpha.0] - 2026-12-24
 
 ### Added
