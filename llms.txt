@@ -1,0 +1,35 @@
+# opencode-doom-loop-detector
+
+> Doom-loop detection plugin for opencode v2. Catches repeated tool-call loops (consecutive repeats, periodic rotations, zero-gain multi-line loops, and repeated equivalent failures) and pauses execution through opencode's native `doom_loop` permission prompt.
+
+## Install
+
+- CLI: `opencode plugin add opencode-doom-loop-detector@latest`
+- Config (`opencode.jsonc`): `{"plugins": ["opencode-doom-loop-detector@latest"]}`
+- npm package: https://www.npmjs.com/package/opencode-doom-loop-detector
+- GitHub repository: https://github.com/metal-huang/opencode-doom-loop-detector
+
+## Core Documentation
+
+- [README (English)](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/README.md): Overview, install, thresholds, 14-harness prior-art summary, and FAQ.
+- [README (Chinese)](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/README.zh-CN.md): Chinese translation of the README.
+- [Design specification](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md): Detection semantics, Signal A/B/C/D rules, permission model, restart fold, cost (~0.1 ms/call), and memory bounds.
+- [E2E verification notes](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md): Real-host `opencode serve` verification scenarios and manual recipe.
+- [Security policy](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/SECURITY.md): Vulnerability reporting and privacy/redaction guarantees.
+- [Changelog](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/CHANGELOG.md): Release history.
+
+## Research Reports & Upstream Context
+
+- [Incident analysis & call-by-call replays](https://metal-huang.github.io/opencode/doom-loop-report/): 199-call real session incident, Signals A–D, 49 external community loop reports, and detector replays.
+- [Prior-art review of 14 agent harnesses](https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html): Source-level matrix across 14 agent harnesses and stranded opencode PR replays.
+- [Upstream PR #61328](https://github.com/anomalyco/opencode/pull/61328): Built-in opencode v2 detector sharing the same core logic.
+- [Upstream Issue #59339](https://github.com/anomalyco/opencode/issues/59339): Main tracking issue consolidating external v2 doom-loop reports.
+- [Upstream Issue #61578](https://github.com/anomalyco/opencode/issues/61578): Quantified v2.2.5 incident (923 repeated calls).
+
+## Detector Summary
+
+- **Same-message guard**: Identical tool call emitted 3 times inside one assistant message → permission ask.
+- **Signal A**: Per-signature (tool + canonical JSON input; shell ignores top-level `description`) byte-identical output streak → soft steer at 3, permission ask after 6.
+- **Signal B**: ≥3-line output novelty against a bounded 10k 16-char line-hash store → soft steer at 3 & 5, surgical ask at 8 (when A ≥ 3), circuit breaker at 12.
+- **Signal C**: Per-signature normalized failure-equivalence streak (other tool successes do not reset; includes repeated identical argument-validation rejections) → soft steer at 4, permission ask after 6.
+- **Signal D**: 0–2 line short-output periodic cycles (period 2–16, ≥3 periods, ≥2 distinct outputs) → soft synthetic warning only, never blocks.
