@@ -31,5 +31,5 @@
 - **Same-message guard**: Identical tool call emitted 3 times inside one assistant message → permission ask.
 - **Signal A**: Per-signature (tool + canonical JSON input; shell ignores top-level `description`) byte-identical output streak → soft steer at 3, permission ask after 6.
 - **Signal B**: ≥3-line output novelty against a bounded 10k 16-char line-hash store → soft steer at 3 & 5, surgical ask at 8 (when A ≥ 3), circuit breaker at 12.
-- **Signal C**: Per-signature normalized failure-equivalence streak (other tool successes do not reset; includes repeated identical argument-validation rejections) → soft steer at 4, permission ask after 6.
+- **Signal C**: Per-signature normalized failure-equivalence streak accumulated across the current and previous two user-turn model-output segments (other tool successes do not reset; includes repeated identical argument-validation rejections; clears on same-signature success or workspace file changes) → soft steer at 4, permission ask after 6.
 - **Signal D**: 0–2 line short-output periodic cycles (period 2–16, ≥3 periods, ≥2 distinct outputs) → soft synthetic warning only, never blocks.

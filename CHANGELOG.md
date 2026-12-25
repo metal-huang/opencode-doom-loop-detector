@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] - 2026-12-25
+
+### Changed
+
+- **Signal C 3-segment sliding window**: Signal C failure equivalence now accumulates across the current and previous two user-turn model-output segments (`turnIndex - 2 .. turnIndex`; segment 0 precedes the first user message, user message 3 evicts it) instead of resetting on every user message, preventing unmarked Auto-resume `type: "user"` continuations from laundering repeated tool failures. A changed normalized error restarts the signature's window; same-signature success clears only that signature and workspace file changes clear all Signal C windows; Signal C continues to route through the native `doom_loop` permission prompt (`<tool>:<sigHash>:c`).
+- **Bounded user-message ID deduplication**: Folded history and live `session.inbox.delivered` deliveries are deduplicated by a bounded per-session ID set (`1,024` entries FIFO), so replayed deliveries do not advance or trim the Signal C window twice while still resetting A/B/D and re-arming the sticky circuit breaker.
+- **Package surface & documentation structure**: Moved the Chinese README from repository root to `docs/README.zh-CN.md` so npm consistently selects the English `README.md` as `readmeFilename`.
+
+### Added
+
+- **Automated real-host E2E harness** (`scripts/e2e.ts`, runnable locally via `pnpm run test:e2e`): verifies 6 scenarios against a real `opencode serve` process (Signal A baseline, Signal C baseline, Signal C cross-3-segment window, Signal C eviction boundary, Signal D short-output cycle, and Signal C repeated argument-validation failures) plus `AGENTS.md` progressive reference map.
+- **Package & discoverability metadata**: Added explicit `author`, `homepage`, and `bugs` fields in `package.json`, `SECURITY.md`, repository root `llms.txt`, English/Chinese README FAQ, 14-harness prior-art summary, upstream issue links (`#59339`, `#61578`), and a pre-publish tarball verifier (`scripts/check-pack.mjs`) enforced in CI and release workflows.
+- **Release workflow guardrails**: `.github/workflows/publish.yml` routes prerelease tags (`-alpha.*`, `-beta.*`, `-rc.*`) to their matching npm dist-tag with `--prerelease` GitHub Releases without touching `latest`, and extracts matching `CHANGELOG.md` release notes automatically when creating GitHub Releases.
+
 ## [0.4.0-alpha.3] - 2026-12-25
 
 ### Fixed

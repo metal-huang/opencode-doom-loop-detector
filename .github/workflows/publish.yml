@@ -66,7 +66,29 @@ jobs:
       - name: Create the GitHub Release
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          ARGS=(--generate-notes --verify-tag)
+          NOTES_FILE="$(mktemp)"
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.argv[1];
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n").split("\n");
+            const start = lines.findIndex((l) => l.startsWith("## [" + ver + "]"));
+            if (start !== -1) {
+              const rest = lines.slice(start + 1);
+              const next = rest.findIndex((l) => l.startsWith("## ["));
+              const body = (next === -1 ? rest : rest.slice(0, next)).join("\n").trim();
+              if (body) fs.writeFileSync(process.argv[2], body + "\n", "utf8");
+            }
+          ' "$VER" "$NOTES_FILE"
+          ARGS=(--verify-tag)
+          if [ -s "$NOTES_FILE" ]; then
+            PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$GITHUB_REF_NAME" | head -n 1 || true)
+            if [ -n "$PREV_TAG" ]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$PREV_TAG" "$GITHUB_REF_NAME" >> "$NOTES_FILE"
+            fi
+            ARGS+=(--notes-file "$NOTES_FILE")
+          else
+            ARGS+=(--generate-notes)
+          fi
           case "$VER" in
             *-*) ARGS+=(--prerelease) ;;
           esac
