@@ -13,7 +13,7 @@
 
 - [README (English)](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/README.md): Overview, install, thresholds, 14-harness prior-art summary, and FAQ.
 - [README (Chinese)](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/README.zh-CN.md): Chinese translation of the README.
-- [Design specification](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md): Detection semantics, Signal A/B/C/D rules, permission model, restart fold, cost (~0.1 ms/call), and memory bounds.
+- [Design specification](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md): Detection semantics, Signal A/B/C/D rules, permission model, restart fold, overhead profile, and memory bounds.
 - [E2E verification notes](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/e2e.md): Real-host `opencode serve` verification scenarios and manual recipe.
 - [Security policy](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/SECURITY.md): Vulnerability reporting and privacy/redaction guarantees.
 - [Changelog](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/CHANGELOG.md): Release history.
@@ -22,14 +22,15 @@
 
 - [Incident analysis & call-by-call replays](https://metal-huang.github.io/opencode/doom-loop-report/): 199-call real session incident, Signals A–D, 49 external community loop reports, and detector replays.
 - [Prior-art review of 14 agent harnesses](https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html): Source-level matrix across 14 agent harnesses and stranded opencode PR replays.
-- [Upstream PR #61328](https://github.com/anomalyco/opencode/pull/61328): Built-in opencode v2 detector sharing the same core logic.
+- [Upstream PR #61328](https://github.com/anomalyco/opencode/pull/61328): Proposed built-in opencode v2 detector (open, unmerged PR #61328; shares the identical detector core and plugin ID).
 - [Upstream Issue #59339](https://github.com/anomalyco/opencode/issues/59339): Main tracking issue consolidating external v2 doom-loop reports.
 - [Upstream Issue #61578](https://github.com/anomalyco/opencode/issues/61578): Quantified v2.2.5 incident (923 repeated calls).
 
 ## Detector Summary
 
-- **Same-message guard**: Identical tool call emitted 3 times inside one assistant message → permission ask.
-- **Signal A**: Per-signature (tool + canonical JSON input; shell ignores top-level `description`) byte-identical output streak → soft steer at 3, permission ask after 6.
-- **Signal B**: ≥3-line output novelty against a bounded 10k 16-char line-hash store → soft steer at 3 & 5, surgical ask at 8 (when A ≥ 3), circuit breaker at 12.
-- **Signal C**: Per-signature normalized failure-equivalence streak accumulated across the current and previous two user-turn model-output segments (other tool successes do not reset; includes repeated identical argument-validation rejections; clears on same-signature success or workspace file changes) → soft steer at 4, permission ask after 6.
-- **Signal D**: 0–2 line short-output periodic cycles (period 2–16, ≥3 periods, ≥2 distinct outputs) → soft synthetic warning only, never blocks.
+- **Same-message guard**: Identical-signature tool call emitted 3 times inside one assistant message (not required to be consecutive) → permission ask before the 3rd emission.
+- **Signal A**: Per-signature (tool + canonical JSON input; shell ignores top-level `description`) byte-identical output streak → soft steer at 3, permission ask after 6 (before the 7th emission).
+- **Signal B**: ≥3-line (non-blank/non-separator, volatile tokens normalized) low-novelty (`novel < 2` and `novel / lines < 0.5`) outputs against a bounded 10k 16-char line-hash FIFO store (tightened to 1,000 on run end) → soft steer at 3 & 5, surgical ask after 8 (before the 9th emission, when A ≥ 3), circuit breaker ask after 12 (before the 13th emission).
+- **Signal C**: Per-signature normalized failure-equivalence streak accumulated across the current and previous two user-turn model-output segments (other tool successes do not reset; includes repeated identical argument-validation rejections; clears on same-signature success or workspace file changes) → soft steer at 4, permission ask after 6 (before the 7th emission).
+- **Signal D**: 0–2 line short-output periodic cycles (period 2–16, ≥3 periods, ≥2 distinct outputs) → soft synthetic `<system-update>` warning only, never blocks.
+- **Unobserved layer & exemptions**: `question` and running background `shell` (`metadata.status === "running"`) bypass A/B/C/D and trigger a one-time `doom_loop` permission ask after 6 accountings (before the 7th emission); outer Code Mode `execute` calls are exempt.

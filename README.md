@@ -33,34 +33,37 @@ The official `dev` branch has no built-in doom-loop plugin. If you run a custom 
 
 ## What It Catches
 
-Counting is **per signature** (tool + canonical input) rather than by adjacency, so interleaved calls and periodic rotations cannot reset a streak; repeats only count when output is byte-identical, so productive read-edit-test loops never accumulate.
+Signal A and Signal C count **per signature** (`tool` + canonical input) rather than by adjacency, so interleaved calls and periodic rotations cannot reset their streaks. Signal A counts a repeat only when output is byte-identical (so productive read-edit-test loops with changing outputs do not advance Signal A); Signal B tracks session-wide multi-line novelty (any novel multi-line output resets `bStreak`); Signal C tracks normalized equivalent errors across three user-turn segments; and Signal D detects short-output cycles with ≥ 2 distinct outputs.
 
 | Detector | Pattern caught | Default thresholds |
 | :--- | :--- | :--- |
-| **Same-message guard** | Identical tool call emitted 3 times inside one assistant message (v1 behavior) | Permission ask at 3 |
-| **Signal A** | Same tool + input returning byte-identical output (ignores shell narrative `description`; hashes file URI+MIME) | Soft steer at 3, permission ask at 6 |
-| **Signal B** | Multi-line outputs (≥ 3 lines) adding no new line-level information | Soft steer at 3 & 5, surgical ask at 8 (when A ≥ 3), circuit breaker at 12 |
-| **Signal C** | Same tool + input failing with equivalent errors, accumulated over the current and previous two user-turn segments (segment 0 precedes the first user message; user 3 evicts it) | Soft steer at 4, permission ask at 6 |
+| **Same-message guard** | Identical-signature tool call emitted 3 times inside one assistant message (not required to be consecutive; v1 single-message scope) | Permission ask before the 3rd emission |
+| **Signal A** | Same tool + canonical input returning byte-identical output (ignores shell narrative `description`; hashes file URI+MIME) | Soft steer at 3, permission ask after 6 (before the 7th emission) |
+| **Signal B** | Multi-line outputs (≥ 3 non-blank/non-separator lines, with numbers/durations/timestamps/hex IDs normalized before comparison) adding low line-level novelty (`novel < 2` and `novel / lines < 0.5`) | Soft steer at 3 & 5, surgical ask after 8 (before the 9th emission, when A ≥ 3), circuit breaker ask after 12 (before the 13th emission) |
+| **Signal C** | Same tool + canonical input failing with equivalent normalized errors (including repeated identical argument-validation rejections), accumulated over the current and previous two user-turn segments (segment 0 precedes the first user message; user 3 evicts it) | Soft steer at 4, permission ask after 6 (before the 7th emission) |
 | **Signal D** | Short outputs (0–2 lines) repeating in a multi-step cycle (period 2–16, ≥ 3 periods, ≥ 2 distinct outputs), even with varying inputs | Soft steer only (never hard-blocks) |
+| **Unobserved layer** | `question` calls and running background `shell` calls (`metadata.status === "running"`), which bypass A/B/C/D | One-time permission ask after 6 accountings (before the 7th emission) |
+
+> **Exemption**: Outer Code Mode `execute` calls are skipped so only inner tool calls are accounted.
 
 ## Engineering Details & Progressive Reference
 
 Full specifications live in `docs/design.md` and are linked directly by topic:
 
 - **Detection & canonicalization**: why shell `command` text is intentionally not AST-normalized across shell dialects, how file attachments are hashed without leaking URIs, and known soft-warning false-positive boundaries (intentional polling at A=3, alternating two-file edits at D=6). → [Detection principle](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#detection-principle)
-- **Permissions & escape hatch**: every hard stop routes through the native `doom_loop` permission ask; agent/session explicit rules and newer host `doom_loop: ask` rules take precedence; older hosts persist "Allow always" per project and exact resource in plugin KV (isolated across A/B/C/circuit); rejecting with feedback (`CorrectedError`) redirects the model without a sticky stop; real user messages reset per-turn counters while retaining B's seen-line memory until compaction; Signal C failures use a three-segment sliding window across user turns and clear on same-signature success or workspace file changes. → [Intervention & permissions](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#intervention)
-- **Cost, memory bounds & restart recovery**: ~0.1 ms per tool call on a 199-call real incident corpus, zero I/O during detection, bounded LRU maps (4096 signatures, 10k 16-char line hashes, 64 sessions), history-fold state rebuild after restart, and no runtime dependencies beyond `@opencode/plugin`, `@opencode/schema`, and Effect. → [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
+- **Permissions & escape hatch**: every hard stop routes through the native `doom_loop` permission ask; agent/session explicit rules and newer host `doom_loop: ask` rules take precedence; older hosts persist "Allow always" per project and exact resource in plugin KV (isolated across A/B/C/circuit); rejecting with feedback (`CorrectedError`) redirects the model without a sticky stop; real user messages reset per-turn counters while retaining B's seen-line memory across turns (tightened to the newest 1,000 hashes on run end, capped at 10k with oldest-half FIFO eviction, cleared on compaction); Signal C failures use a three-segment sliding window across user turns and clear on same-signature success or workspace file changes. → [Intervention & permissions](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#intervention)
+- **Cost, memory bounds & restart recovery**: in-process hash counting with zero I/O during detection (sub-millisecond on short tool outputs, scaling linearly with output size), bounded memory (4,096-entry LRU maps for signatures/unobserved/failures, a 10k oldest-half FIFO store of 16-char line hashes tightened to 1,000 on run end, 64-session LRU), history-fold state rebuild after restart, and no runtime dependencies beyond `peerDependencies` (`@opencode/plugin@^2.2.5`, `@opencode/schema@^2.2.5`, `effect@4.0.6`). → [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
 - **Structured logging & redaction**: lowercase Effect logger events with structured metadata (`sessionID`, `tool`, `signal`, `sigHash`, `resource`); raw commands, URIs, tokens, tool output, and user feedback are never logged. → [Logging](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#logging)
 
 ## Prior-Art Summary (14 Agent Harnesses)
 
 Before designing this detector, we audited loop handling across 14 agent harnesses at the source level:
 
-- **Adjacent-only counters** (`opencode v1`, `Cline`, `Roo Code`, `crewAI`, `AutoGPT`): any intervening tool call resets the streak, so periodic rotations (`status → diff --stat → diff file`) never trigger.
-- **Short rolling windows or remind-only guards** (`OpenClaw`, `deepseek-harness`): a 30-call window with a 20-call block threshold cannot catch a period-4 rotation (max single-signature streak is 15), while remind-only prompts fail when a model acknowledges the loop and keeps calling tools.
+- **Adjacent-only counters** (`opencode v1`, `Cline`, `Roo Code`, `crewAI`, `AutoGPT`, `takt`): any intervening tool call resets the streak (even when `takt` includes `resultHash` in its 4-tuple), so periodic rotations (`status → diff --stat → diff file`) never trigger.
+- **Cross-step streak without output gating or remind-only / short-window guards** (`kimi-code`, `OpenClaw`, `deepseek-harness`): `kimi-code` tracks cross-step streaks (3/5/8/12) without checking output identity; `OpenClaw`'s 30-call window with a 20-call block threshold cannot catch a period-4 rotation (at most 8 occurrences of any single signature per 30-call window, well below the 20-call block tier); and `deepseek-harness`'s remind-only prompts fail when a model acknowledges the loop and keeps calling tools.
 - **K-period + LLM detectors** (`gemini-cli`): detect rotations, but hard-reset on user messages and add LLM cost, latency, and nondeterminism.
-- **No general tool-loop detector** (`Claude Code`, `Codex` outside goal mode, `pi`): leave arbitrary tool-call loops unhandled at the harness layer.
-- **This plugin**: tracks streaks **per signature** without time windows, gates Signal A on **byte-identical output**, tracks multi-line novelty (Signal B), normalized error streaks (Signal C), and soft short-output cycles (Signal D), runs locally with zero LLM calls, and pauses through native `doom_loop` permission asks.
+- **No general inline tool-loop gate** (`Claude Code`, `Codex` outside goal mode, `pi`, `AgentSight`): leave arbitrary tool-call loops unhandled inline at the harness layer (`AgentSight` provides out-of-process observability without an inline gate).
+- **This plugin**: tracks Signal A and Signal C streaks **per signature** without time windows, gates Signal A on **byte-identical output**, tracks multi-line novelty (Signal B), normalized error streaks across 3 user-turn segments (Signal C), and soft short-output cycles (Signal D), runs locally with zero LLM calls, and pauses through native `doom_loop` permission asks.
 
 Full source-level matrix and call-by-call PR replays: [Prior-art review of 14 agent harnesses](https://metal-huang.github.io/opencode/doom-loop-report/prior-art.html).
 

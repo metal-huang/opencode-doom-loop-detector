@@ -20,13 +20,13 @@
 
 - Updated `scripts/check-pack.mjs` to inspect the real packed `.tgz` archive entries directly via `tar -tzf`, eliminating cross-version `npm pack --json` schema mismatches in release CI.
 
-## [0.4.0-alpha.2] - 2026-12-25
+## [0.4.0-alpha.2] - 2026-12-25 (not published to npm: pack verification failed in CI)
 
 ### Fixed
 
 - Fixed `scripts/check-pack.mjs` to accept both single-object and array JSON outputs from `npm pack --dry-run --json` across npm versions (fixing OIDC release publish on `npm@latest`).
 
-## [0.4.0-alpha.1] - 2026-12-25
+## [0.4.0-alpha.1] - 2026-12-25 (not published to npm: pack verification failed in CI)
 
 ### Fixed
 

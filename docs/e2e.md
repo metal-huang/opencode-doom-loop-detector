@@ -13,10 +13,10 @@ pnpm run test:e2e
 What `scripts/e2e.ts` does:
 
 1. Builds `dist/index.js` and creates two **separate sibling temp directories**:
-   - `workspace/` — a clean git repo containing only `README.md`.
+   - `workspace/` — a clean git repo containing `README.md`, `alpha.txt`, and `beta.txt`.
    - `runtime/` — holds `OPENCODE_DB` (`e2e.db`), `OPENCODE_CONFIG_DIR` (`opencode.jsonc` pointing `plugins` at the local repository directory so OpenCode loads `./dist/index.js` with its local `node_modules`), `OPENCODE_TEST_HOME`, and `XDG_*` directories. It never touches your global opencode npm cache.
 2. Starts an in-process stub SSE model on an ephemeral port and spawns a real `opencode serve` process against `workspace/`.
-3. Drives 6 scenarios through the real HTTP API (`/api/session`, `/prompt`, `/permission`, `/export`) and asserts:
+3. Drives 6 scenarios through the real HTTP API (`/api/session`, `/api/session/:id/prompt`, `/api/session/:id/permission`, `/api/experimental/session/:id/export`) and asserts:
    - **Signal A baseline**: 3rd identical `read` emits 1 synthetic A reminder; 7th emission raises a pending `doom_loop` permission ask with unsuffixed `read:<sigHash>`; original tool outputs are untouched.
    - **Signal C baseline**: 4th identical failing `read` emits 1 synthetic C reminder; 7th emission raises a pending `doom_loop` permission ask with `read:<sigHash>:c`; original tool errors are untouched.
    - **Signal C cross-3-segment window**: 3 failures in turn 1 + unmarked `type: "user"` prompt (simulating Auto-resume) + 2 failures in turn 2 (4th triggers synthetic C reminder) + 2nd `type: "user"` prompt + 2 emissions in turn 3 raises `read:<sigHash>:c`.
@@ -81,7 +81,7 @@ opencode run "read the file"
 
 Expected behavior:
 
-- **Signal A soft reminder**: the first two identical outputs produce no A reminder. The third completed call admits one synthetic `system-reminder` (`delivery: "steer"`, `resume: false`) stating the call "has returned byte-identical output 3 times in a row".
+- **Signal A soft reminder**: the first two identical outputs produce no A reminder. The third completed call admits one synthetic reminder wrapped in `<system-update>` (`delivery: "steer"`, `resume: false`) stating the call "has returned byte-identical output 3 times in a row".
 - **Original output is untouched**: every `read` result contains only the original `README.md` content.
 - **Subsequent Signal A permission check**: after six identical accountings, the seventh emission evaluates `doom_loop` permission with A's exact unsuffixed resource. (In headless `opencode run`, the ask may be auto-resolved by the host; use `scripts/e2e.ts` with `opencode serve` to inspect pending permission prompts directly.)
 - **Signal C**: if the file does not exist, the fourth identical failure produces a synthetic C reminder ("The read tool has failed 4 times in a row with the same error."), and repeated failures persist across up to 3 model-output segments when intervening user messages arrive without workspace file changes.
