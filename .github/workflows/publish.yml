@@ -9,19 +9,23 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -34,18 +38,26 @@ jobs:
       - run: pnpm test
       - run: pnpm run check:pack
 
-      - name: Check the tag matches package.json
+      - name: Resolve and validate version
+        id: version
+        shell: bash
         run: |
+          set -euo pipefail
           PKG=$(node -p "require('./package.json').version")
-          VER="${GITHUB_REF_NAME#v}"
-          if [ "$PKG" != "$VER" ]; then
-            echo "version mismatch: package.json=$PKG tag=${GITHUB_REF_NAME}"
+          TAG="v$PKG"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "version mismatch: package.json=$PKG tag=${GITHUB_REF_NAME}" >&2
             exit 1
           fi
+          echo "version=$PKG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Publish to npm (OIDC Trusted Publishing, no token)
+        shell: bash
+        env:
+          VER: ${{ steps.version.outputs.version }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
           case "$VER" in
             *-alpha.*) DIST_TAG="alpha" ;;
             *-alpha) DIST_TAG="alpha" ;;
@@ -56,17 +68,38 @@ jobs:
             *-*) DIST_TAG="next" ;;
             *) DIST_TAG="latest" ;;
           esac
-          if npm view "opencode-doom-loop-detector@$VER" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+          set +e
+          npm_lookup=$(npm view "opencode-doom-loop-detector@$VER" version --registry=https://registry.npmjs.org 2>&1)
+          npm_status=$?
+          set -e
+          if [ "$npm_status" -eq 0 ]; then
             echo "already published: $VER"
             exit 0
+          elif [[ "$npm_lookup" != *E404* ]]; then
+            echo "$npm_lookup" >&2
+            exit "$npm_status"
           fi
           echo "Publishing $VER to npm dist-tag: $DIST_TAG"
           npm publish --registry=https://registry.npmjs.org --access public --provenance --tag "$DIST_TAG"
 
       - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG does not exist; skipping GitHub Release creation."
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; skipping."
+            exit 0
+          fi
           NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
           node -e '
             const fs = require("node:fs");
             const ver = process.argv[1];
@@ -81,9 +114,9 @@ jobs:
           ' "$VER" "$NOTES_FILE"
           ARGS=(--verify-tag)
           if [ -s "$NOTES_FILE" ]; then
-            PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$GITHUB_REF_NAME" | head -n 1 || true)
+            PREV_TAG=$(git tag --sort=-creatordate | grep -vxF "$TAG" | head -n 1 || true)
             if [ -n "$PREV_TAG" ]; then
-              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$PREV_TAG" "$GITHUB_REF_NAME" >> "$NOTES_FILE"
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG" >> "$NOTES_FILE"
             fi
             ARGS+=(--notes-file "$NOTES_FILE")
           else
@@ -92,6 +125,4 @@ jobs:
           case "$VER" in
             *-*) ARGS+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" "${ARGS[@]}"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          gh release create "$TAG" "${ARGS[@]}"
