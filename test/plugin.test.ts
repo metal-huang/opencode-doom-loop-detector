@@ -61,6 +61,7 @@ interface Harness {
   readonly interrupts: () => number
   readonly setOutcome: (outcome: Outcome) => void
   readonly publish: (event: TestEvent) => Effect.Effect<void, Error>
+  readonly close: () => Promise<void>
   readonly logs: ReadonlyArray<CapturedLog>
 }
 
@@ -121,6 +122,7 @@ async function run(options?: {
   history?: SessionMessage.Info[]
   cap?: number
   inboxCap?: number
+  requestCap?: number
   storage?: Map<string, unknown>
   projectID?: string
   eventStream?: Stream.Stream<TestEvent>
@@ -239,7 +241,11 @@ async function run(options?: {
   await Effect.runPromise(
     capture.observe(
       Effect.provideService(
-        makePlugin({ maxTrackedSessions: options?.cap, maxTrackedInbox: options?.inboxCap }).effect(ctx as never),
+        makePlugin({
+          maxTrackedSessions: options?.cap,
+          maxTrackedInbox: options?.inboxCap,
+          maxTrackedRequests: options?.requestCap,
+        }).effect(ctx as never),
         Scope.Scope,
         scope,
       ),
@@ -259,6 +265,7 @@ async function run(options?: {
       outcome = next
     },
     publish: (event) => Effect.as(Queue.offer(queue, event), undefined),
+    close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
     logs: capture.logs,
   }
 }
@@ -289,20 +296,25 @@ const evaluation = (resource: string, overrides?: Partial<EvaluateEvent>): Evalu
   ...overrides,
 })
 
-const permissionAsked = (requestID: string, resources: ReadonlyArray<string>, metadata?: Record<string, unknown>) =>
+const permissionAsked = (
+  requestID: string,
+  resources: ReadonlyArray<string>,
+  metadata?: Record<string, unknown>,
+  ses = sessionID,
+) =>
   ({
     id: `evt_${requestID}`,
     created: 0,
     type: "permission.asked",
-    data: { id: requestID, sessionID, action: "doom_loop", resources, metadata },
+    data: { id: requestID, sessionID: ses, action: "doom_loop", resources, metadata },
   }) as unknown as TestEvent
 
-const permissionReplied = (requestID: string, reply: Permission.Reply) =>
+const permissionReplied = (requestID: string, reply: Permission.Reply, ses = sessionID) =>
   ({
     id: `evt_reply_${requestID}`,
     created: 1,
     type: "permission.replied",
-    data: { requestID, sessionID, reply },
+    data: { requestID, sessionID: ses, reply },
   }) as unknown as TestEvent
 
 const settleEvents = () => new Promise((resolve) => setTimeout(resolve, 100))
@@ -1643,6 +1655,134 @@ describe("doom loop plugin (standalone)", () => {
       expect(levelOf(h, "doom loop permission not granted")).toBeUndefined()
       // Existing circuit handling still treats an interrupted ask as a stop and interrupts.
       expect(h.interrupts()).toBe(1)
+    })
+  })
+
+  describe("state cleanup and leak bounds", () => {
+    const sourceMeta = { source: "opencode-doom-loop-detector" }
+
+    it("bounds pending permission requests at maxTrackedRequests and evicts the oldest unanswered entries", async () => {
+      const storage = new Map<string, unknown>()
+      const h = await run({ storage, requestCap: 2 })
+      await Effect.runPromise(h.publish(permissionAsked("req_oldest", ["shell:oldest"], sourceMeta)))
+      await Effect.runPromise(h.publish(permissionAsked("req_mid", ["shell:mid"], sourceMeta)))
+      await Effect.runPromise(h.publish(permissionAsked("req_newest", ["shell:newest"], sourceMeta)))
+      await settleEvents()
+
+      // The oldest unanswered request was evicted past requestCap=2, so a late always reply ignores it.
+      await Effect.runPromise(h.publish(permissionReplied("req_oldest", "always")))
+      // Requests within the cap still persist approvals normally.
+      await Effect.runPromise(h.publish(permissionReplied("req_mid", "always")))
+      await Effect.runPromise(h.publish(permissionReplied("req_newest", "always")))
+      await settleEvents()
+
+      expect(storage.has(`approval:${projectID}:shell:oldest`)).toBe(false)
+      expect(storage.get(`approval:${projectID}:shell:mid`)).toBe(true)
+      expect(storage.get(`approval:${projectID}:shell:newest`)).toBe(true)
+    })
+
+    it("cleans up abandoned pending permission requests on execution end without affecting other sessions", async () => {
+      const endEvents = [
+        "session.execution.interrupted",
+        "session.execution.failed",
+        "session.execution.succeeded",
+      ] as const
+      for (const endType of endEvents) {
+        const storage = new Map<string, unknown>()
+        const h = await run({ storage })
+        const sesA = `ses_end_a_${endType}`
+        const sesB = `ses_end_b_${endType}`
+        await Effect.runPromise(h.publish(permissionAsked("req_a", ["shell:abandoned"], sourceMeta, sesA)))
+        await Effect.runPromise(h.publish(permissionAsked("req_b", ["shell:active"], sourceMeta, sesB)))
+        await Effect.runPromise(
+          h.publish({
+            type: endType,
+            data: { sessionID: sesA },
+          } as unknown as TestEvent),
+        )
+        await settleEvents()
+
+        await Effect.runPromise(h.publish(permissionReplied("req_a", "always", sesA)))
+        await Effect.runPromise(h.publish(permissionReplied("req_b", "always", sesB)))
+        await settleEvents()
+
+        expect(storage.has(`approval:${projectID}:shell:abandoned`), endType).toBe(false)
+        expect(storage.get(`approval:${projectID}:shell:active`), endType).toBe(true)
+      }
+    })
+
+    it("cleans up session cache, pending inbox, pending requests, and KV circuit on session.deleted", async () => {
+      const sesA = "ses_del_a"
+      const sesB = "ses_del_b"
+      const storage = new Map<string, unknown>([
+        [`circuit:${sesA}`, true],
+        [`circuit:${sesB}`, true],
+      ])
+      const h = await run({ storage })
+      const input = { command: "git status" }
+      const out = "on branch main\nnothing to commit\nworking tree clean"
+      for (let i = 1; i <= 6; i++) {
+        await emit(h, "shell", input, `del_a_${i}`, text(out), sesA)
+      }
+      await Effect.runPromise(h.publish(permissionAsked("req_del_a", ["shell:del_a"], sourceMeta, sesA)))
+      await Effect.runPromise(h.publish(permissionAsked("req_del_b", ["shell:del_b"], sourceMeta, sesB)))
+      await Effect.runPromise(
+        h.publish({
+          type: "session.inbox.enqueued",
+          data: {
+            inboxID: "inb_del_a",
+            sessionID: sesA,
+            item: { type: "user", payload: { text: "hi" }, delivery: "queue" },
+          },
+        } as unknown as TestEvent),
+      )
+      await Effect.runPromise(
+        h.publish({
+          type: "session.deleted",
+          data: { sessionID: sesA },
+        } as unknown as TestEvent),
+      )
+      await settleEvents()
+
+      // Deleted session's KV circuit is removed while other session's circuit stays intact.
+      expect(storage.has(`circuit:${sesA}`)).toBe(false)
+      expect(storage.get(`circuit:${sesB}`)).toBe(true)
+
+      // Deleted session's pending request is removed while other session's request still works.
+      await Effect.runPromise(h.publish(permissionReplied("req_del_a", "always", sesA)))
+      await Effect.runPromise(h.publish(permissionReplied("req_del_b", "always", sesB)))
+      await settleEvents()
+      expect(storage.has(`approval:${projectID}:shell:del_a`)).toBe(false)
+      expect(storage.get(`approval:${projectID}:shell:del_b`)).toBe(true)
+
+      // Deleted session's in-memory detector cache was dropped, so a new touch re-folds fresh state.
+      const exit = await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "del_a_7", sesA))))
+      expect(Exit.isSuccess(exit)).toBe(true)
+      expect(h.asserted).toHaveLength(0)
+    })
+
+    it("clears in-memory tracking maps and stops event handling when the plugin scope closes", async () => {
+      const storage = new Map<string, unknown>()
+      const h = await run({ storage })
+      const input = { command: "git status" }
+      const out = "on branch main\nnothing to commit\nworking tree clean"
+      for (let i = 1; i <= 6; i++) {
+        await emit(h, "shell", input, `disp_${i}`, text(out))
+      }
+      await Effect.runPromise(h.publish(permissionAsked("req_disp", ["shell:disp"], sourceMeta)))
+      await settleEvents()
+
+      await h.close()
+
+      // Event stream stopped and requests cleared on disposal: late replies write nothing.
+      await Effect.runPromise(h.publish(permissionReplied("req_disp", "always")))
+      await settleEvents()
+      expect(storage.has(`approval:${projectID}:shell:disp`)).toBe(false)
+
+      // Sessions cache was cleared on disposal, so a call after close re-folds from empty history.
+      const exit = await Effect.runPromise(Effect.exit(h.before(beforeEvent("shell", input, "disp_7"))))
+      expect(Exit.isSuccess(exit)).toBe(true)
+      expect(h.asserted).toHaveLength(0)
     })
   })
 })

@@ -34,9 +34,12 @@ jobs:
         run: npm install --global npm@latest
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
+      - run: pnpm run typecheck
       - run: pnpm test
+      - run: pnpm run build
       - run: pnpm run check:pack
+      - run: node gate/doc_links.mjs
+      - run: node gate/allow_expiry.mjs src test
 
       - name: Resolve and validate version
         id: version
