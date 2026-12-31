@@ -25,8 +25,9 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun test
-      - run: bun run build
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: pnpm run build
       - run: pnpm run check:pack
       - run: node gate/doc_links.mjs
+      - run: node gate/allow_expiry.mjs src test
