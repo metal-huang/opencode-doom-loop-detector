@@ -5,7 +5,7 @@ import { DoomLoopDetector } from "./detector.js"
 
 // Rebuilds detector state from durable session history when a session is first touched after a
 // restart. The history read is SessionHistory's "latest" view — it starts at the most recent
-// completed compaction — and only the accounting half is replayed. Two calibrations keep the
+// completed compaction — and only the accounting half is replayed. Three calibrations keep the
 // replay faithful to the live path:
 //
 // - Calls the before hook rejected DID persist (as error parts) but were never accounted live,

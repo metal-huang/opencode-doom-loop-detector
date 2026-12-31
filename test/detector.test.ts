@@ -667,7 +667,7 @@ describe("doom loop detector", () => {
       expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(5)
     })
 
-    it("survives interleaved successes of other tools and clears on same-tool success", () => {
+    it("survives interleaved successes of other signatures and clears only on same-signature success", () => {
       const state = DoomLoopDetector.state()
       const sig = DoomLoopDetector.signature("edit", { filePath: "a.ts", oldString: "x" })
       for (let i = 0; i < 3; i++) {
@@ -678,8 +678,13 @@ describe("doom loop detector", () => {
           sigHash: DoomLoopDetector.signature("read", { f: `f${i}` }),
           text: `new ${i}\nlines ${i}\nhere ${i}`,
         })
+        DoomLoopDetector.recordCompleted(state, {
+          tool: "edit",
+          sigHash: DoomLoopDetector.signature("edit", { filePath: `other_${i}.ts`, oldString: "y" }),
+          text: "Edited other file",
+        })
       }
-      // retry-then-read: successful reads of other files must not launder the failing edit.
+      // Interleaved successes of other tools or other signatures of the same tool must not launder the failing edit.
       expect(DoomLoopDetector.failureStreak(state.failures.get(sig))).toBe(3)
       DoomLoopDetector.recordCompleted(state, { tool: "edit", sigHash: sig, text: "ok" })
       expect(state.failures.has(sig)).toBe(false)
@@ -1326,6 +1331,36 @@ describe("doom loop detector", () => {
       expect(state.unobserved.has("u_old")).toBe(false)
       DoomLoopDetector.recordUnobserved(state, "u_0")
       expect(state.unobserved.get("u_0")).toBe(2)
+    })
+
+    it("bounds the failures map with the same LRU rule", () => {
+      const state = DoomLoopDetector.state()
+      const fail = (sigHash: string) =>
+        DoomLoopDetector.recordFailed(state, { tool: "edit", sigHash, errorText: "String not found", validation: false })
+      fail("f_old")
+      for (let i = 0; i < 4096; i++) fail(`f_${i}`)
+      expect(state.failures.size).toBe(4096)
+      expect(state.failures.has("f_old")).toBe(false)
+      fail("f_0")
+      expect(DoomLoopDetector.failureStreak(state.failures.get("f_0"))).toBe(2)
+    })
+
+    it("bounds the per-message emitted map at 4096 while keeping hot signatures firing the guard", () => {
+      const state = DoomLoopDetector.state()
+      const emitCall = (sigHash: string) =>
+        DoomLoopDetector.beforeCall(state, { tool: "shell", sigHash, messageID: "huge_msg" })
+      expect(emitCall("e_old").kind).toBe("pass")
+      expect(emitCall("e_hot").kind).toBe("pass")
+      for (let i = 0; i < 4095; i++) {
+        expect(emitCall(`e_${i}`).kind).toBe("pass")
+      }
+      expect(state.emitted.counts.size).toBe(4096)
+      expect(state.emitted.counts.has("e_old")).toBe(false)
+      expect(state.emitted.counts.has("e_hot")).toBe(true)
+      // Re-firing e_hot keeps it in the LRU window and still triggers the 3rd-emission guard.
+      expect(emitCall("e_hot").kind).toBe("pass")
+      expect(emitCall("e_hot")).toMatchObject({ kind: "assert", signal: "guard", count: 3 })
+      expect(state.emitted.counts.size).toBe(4096)
     })
   })
 })

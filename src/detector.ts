@@ -1,19 +1,22 @@
 export * as DoomLoopDetector from "./detector.js"
 
 // Pure doom-loop detection core: no Effect, no opencode imports, portable across hosts.
-// Four permission-backed detectors, plus soft-only Signal D for short-output cycles:
+// Four core permission-backed detectors, plus a one-time unobserved-layer prompt and soft-only Signal D:
 // - Signal A: per-signature (tool + canonical input) identical-output streak. Warn 3, block 6.
 // - Signal B: global line-level information novelty. Warn 3/5, surgical block 8 (needs A streak >= 3
-//   as corroboration), circuit breaker 12 (hard stop until the user speaks).
+//   as corroboration), circuit breaker 12 (doom_loop ask whose non-correction denial becomes a sticky
+//   stop until a real user message arrives).
 // - Signal C: per-signature (tool + canonical input) failure-equivalence streak over the current
 //   and previous two user-turn segments (three model-output segments total). A changed normalized
 //   error restarts that signature's window. Warn 4, block 6 via doom_loop ask. Interleaved
-//   successes of other tools do not reset it; success of the same signature or any workspace file
+//   successes of other signatures do not reset it; success of the same signature or any workspace file
 //   change does.
 // - Same-message repeat guard: identical (tool, input) emitted 3 times within one assistant message
 //   asks exactly once (== 3, not >= 3, so later high-tier prompts cannot be starved by it).
-// - Signal D (short-output cycle): a bounded recent-hash window detects at least three complete
-//   periods of period >= 2. This is always a soft warning and never feeds B/C or a permission prompt.
+// - Unobserved layer (background shell, question): bypasses A/B/C/D and raises a one-time doom_loop
+//   ask after 6 accountings of the same signature.
+// - Signal D (short-output cycle): a bounded recent-hash window over short (< 3 line) outputs detects
+//   at least three complete periods of period >= 2 with >= 2 distinct hashes. Always soft-only.
 // Thresholds are accounted in after hooks and read in before hooks: "block at N" means the call
 // emitted after the Nth accounting (the N+1th emission) is the one challenged in before.
 
@@ -45,8 +48,8 @@ const LINE_LIMIT = 10_000
 // 64-bit full-line hash over raw text, keeping middle changes observable and fixed 16-char storage.
 const LINE_NORMALIZE_CAP = 65_536
 const TIGHTENED_LINE_KEEP = 1_000
-// Per-session cap for the signature (A) and unobserved maps, each bounded independently. An
-// entry is ~100 bytes, so a session worst-cases at ~400KB per map.
+// Per-session LRU cap for each signature-keyed map (signatures, failures, unobserved, and
+// emitted.counts), bounded independently at ~400KB worst case per map.
 const SIGNATURE_LIMIT = 4_096
 
 const FNV_OFFSET = 0xcbf29ce484222325n
@@ -236,7 +239,7 @@ export const resourceSuffix = {
 export const VALIDATION_PREFIX = "Invalid arguments for tool"
 
 // Versions before 0.3 prepended warnings to completed content and appended them to error messages.
-// Keep recognizing that legacy A=3 text when folding durable history.
+// Keep recognizing those legacy A/B/combined warning strings when folding durable history.
 export function injectedWarnings(tool: string): ReadonlyArray<string> {
   const a = copy.warnA(tool, A_WARN)
   return [a, copy.warnB3, copy.warnB5, `${a}\n\n${copy.warnB3}`, `${a}\n\n${copy.warnB5}`]
@@ -296,13 +299,14 @@ export interface SessionState {
   cycleWindow: string[]
   cycleAlerted: boolean
   failures: Map<string, FailureEntry>
-  // Number of user messages observed (live delivery or history fold); the current model-output
-  // segment index for Signal C buckets. Enqueued/cancelled/synthetic messages do not advance it.
   // Bounded set of user message IDs already folded or delivered. A late duplicate event is a
   // no-op for the turn and A/B/D, but still re-arms the circuit in case an old KV read restored it.
   seenUserMessageIDs: Set<string>
+  // Number of user messages observed (live delivery or history fold); the current model-output
+  // segment index for Signal C buckets. Enqueued/cancelled/synthetic messages do not advance it.
   turnIndex: number
-  // Only the current message's bucket is retained; a new messageID drops the old one.
+  // Only the current message's bucket is retained (LRU-capped at SIGNATURE_LIMIT); a new messageID
+  // drops the old one.
   emitted: { messageID: string; counts: Map<string, number> }
   unobserved: Map<string, number>
   highTierPrompted: boolean
@@ -345,7 +349,7 @@ export function beforeCall(current: SessionState, call: Call): Verdict {
     current.emitted = { messageID: call.messageID, counts: new Map() }
   }
   const emitted = (current.emitted.counts.get(call.sigHash) ?? 0) + 1
-  current.emitted.counts.set(call.sigHash, emitted)
+  lruSet(current.emitted.counts, call.sigHash, emitted)
   if (emitted === GUARD_TRIGGER) {
     const entry = current.signatures.get(call.sigHash)
     const corroborated = entry !== undefined && entry.streak >= A_CORROBORATION
@@ -498,7 +502,7 @@ export interface Failed {
 // different commands of one tool failing with the same normalized error would otherwise block an
 // unrelated call of that tool. Counts accumulate across the last three user-turn segments, but
 // only while the normalized error stays identical: a new error hash clears this signature's whole
-// window and restarts at the current segment. Interleaved successes of other tools do not reset it.
+// window and restarts at the current segment. Interleaved successes of other signatures do not reset it.
 export function failureStreak(entry: FailureEntry | undefined): number {
   if (entry === undefined) return 0
   let total = 0

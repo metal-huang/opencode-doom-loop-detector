@@ -9,19 +9,21 @@ import { DoomLoopDetector } from "./detector.js"
 import { DoomLoopFold } from "./fold.js"
 
 // Session state is rebuilt lazily from durable history on first tool-hook touch (fold), so a
-// process restart continues A/C streaks instead of silently zeroing them. The one fact history
-// cannot rebuild is a tripped circuit breaker (B's streak restarts at zero), so it is persisted
-// in plugin KV and re-armed only by a real user message.
+// process restart continues A/C/D and unobserved state instead of silently zeroing them. The one
+// fact history cannot rebuild is a tripped circuit breaker (B's streak restarts at zero), so it is
+// persisted in plugin KV and re-armed only by a real user message.
 //
-// Because every entry can be re-folded, the sessions map is a pure cache: past
-// MAX_TRACKED_SESSIONS the least recently touched entry is dropped and re-folded on its next
-// touch. Every eviction loss is miss-direction — bStreak restarts at zero exactly as after a
-// restart, and calls accounted since the last durable write replay short. The breaker survives
-// in KV, and an executing session touches the map on every hook, so the LRU tail is always a
-// session no hook is touching.
+// Because every entry can be re-folded, the sessions map is a pure cache: past the configured
+// session cap (DEFAULT_MAX_TRACKED_SESSIONS) the least recently touched entry is dropped and
+// re-folded on its next touch. On re-fold, bStreak restarts at zero and calls accounted since the
+// last durable write replay short; because live workspace file changes (`session.step.ended.files`)
+// are not in folded history, re-fold may conservatively retain C failures cleared live (ask-only,
+// never a hard interrupt). The breaker survives in KV, and an executing session touches the map on
+// every hook, so the LRU tail is always a session no hook is touching.
 
 const DEFAULT_MAX_TRACKED_SESSIONS = 64
 const DEFAULT_MAX_TRACKED_INBOX = 1_024
+const DEFAULT_MAX_TRACKED_REQUESTS = 1_024
 
 type Tracked =
   | SessionEvent.Deleted
@@ -108,10 +110,15 @@ const typedErrorTag = (error: unknown): string => {
 const failureLogFields = (error: unknown, cause: Cause.Cause<unknown>) =>
   error === undefined ? { cause: Cause.pretty(cause) } : { error: typedErrorTag(error) }
 
-// Factory-injected cap: tests construct a plugin with a small cap instead of mutating shared state.
-export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedInbox?: number }) {
+// Factory-injected caps: tests construct a plugin with small caps instead of mutating shared state.
+export function makePlugin(options?: {
+  maxTrackedSessions?: number
+  maxTrackedInbox?: number
+  maxTrackedRequests?: number
+}) {
   const cap = options?.maxTrackedSessions ?? DEFAULT_MAX_TRACKED_SESSIONS
   const inboxCap = options?.maxTrackedInbox ?? DEFAULT_MAX_TRACKED_INBOX
+  const requestCap = options?.maxTrackedRequests ?? DEFAULT_MAX_TRACKED_REQUESTS
 
   return define({
     id: "opencode.doom.loop",
@@ -120,6 +127,21 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
     const sessions = new Map<Session.ID, Promise<Entry>>()
     const pendingInbox = new Map<string, { sessionID: Session.ID; isUser: boolean }>()
     const requests = new Map<Permission.ID, { sessionID: Session.ID; resources: ReadonlyArray<string> }>()
+
+    const deleteSessionRequests = (sessionID: Session.ID) => {
+      for (const [id, request] of requests) {
+        if (request.sessionID === sessionID) requests.delete(id)
+      }
+    }
+
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        sessions.clear()
+        pendingInbox.clear()
+        requests.clear()
+      }),
+    )
 
     const folded = (sessionID: Session.ID): Promise<Entry> =>
       Effect.runPromise(
@@ -131,9 +153,9 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
           return entry
         }).pipe(
           // A history or KV read failure must not fail the tool call: fall back to a fresh state
-          // (the pre-fold behavior) rather than dropping detection entirely. Never silently —
-          // this restarts the session's A/C/circuit state, so warn with the cause. catchCause
-          // also covers defects thrown by the fold, which the old Promise.catch swallowed.
+          // rather than dropping detection entirely, and warn with the cause since this resets the
+          // session's restored A/C/D/circuit state. catchCause handles both typed read errors and
+          // unexpected defects thrown during fold.
           Effect.catchCause((cause) =>
             Effect.logWarning(
               "doom-loop detector: failed to restore session state; continuing with a fresh state",
@@ -334,11 +356,10 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
               ...failureLogFields(error, outcome.cause),
             })
           }
-          // A rule-based denial makes the stop sticky; a CorrectedError carries model feedback and
-          // returns as a plain Tool.Error so the model can act on it (no sticky stop, no interrupt).
-          // Only a CorrectedError returns as plain feedback for the model (no sticky stop).
-          // The public API errors are Tool.Error, so identify a correction by its tag (both a bare
-          // error and the host-wrapped `error` field), rather than by class identity.
+          // Any non-CorrectedError outcome (denial, defect, or interrupt) makes the stop sticky and
+          // interrupts the session; only a CorrectedError returns as plain Tool.Error feedback so the
+          // model can act on it without tripping a sticky stop. Identify a correction by its tag
+          // (both bare errors and the host-wrapped `error` field) rather than class identity.
           const corrected =
             tagOf(error) === "Permission.CorrectedError" ||
             tagOf(innerErrorOf(error)) === "Permission.CorrectedError"
@@ -413,10 +434,9 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
         const sigHash = DoomLoopDetector.signature(event.tool, event.input)
         if (event.status === "error") {
           // Failure events feed signal C only — they never enter A/B, or a run of failures with
-          // distinct messages would count as identical empty outputs.
-          // Deviation from ⑦, declared: error events carry no metadata, so a background shell's
-          // launch failure cannot be distinguished and is counted into C. Deliberately conservative
-          // direction (detect more; C still only ever asks, never hard-blocks silently).
+          // distinct messages would count as identical empty outputs. Error events carry no
+          // metadata, so a background shell launch failure cannot be distinguished from a normal
+          // error and conservatively counts into C (which only ever asks, never hard-blocks silently).
           const warning = DoomLoopDetector.recordFailed(current.state, {
             tool: event.tool,
             sigHash,
@@ -463,7 +483,13 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
           const sessionID = event.data.sessionID
           if (event.type === "permission.asked") {
             if (event.data.action !== "doom_loop" || event.data.metadata?.source !== permissionMetadata.source) return
+            requests.delete(event.data.id)
             requests.set(event.data.id, { sessionID, resources: event.data.resources })
+            while (requests.size > requestCap) {
+              const oldest = requests.keys().next().value
+              if (oldest === undefined) break
+              requests.delete(oldest)
+            }
             return
           }
           if (event.type === "permission.replied") {
@@ -483,9 +509,7 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
             for (const [id, item] of pendingInbox) {
               if (item.sessionID === sessionID) pendingInbox.delete(id)
             }
-            for (const [id, request] of requests) {
-              if (request.sessionID === sessionID) requests.delete(id)
-            }
+            deleteSessionRequests(sessionID)
             yield* ctx.storage.remove(circuitKey(sessionID)).pipe(Effect.ignore)
             return
           }
@@ -540,6 +564,9 @@ export function makePlugin(options?: { maxTrackedSessions?: number; maxTrackedIn
             mutate(sessionID, DoomLoopDetector.compacted)
             return
           }
+          // Execution ended (succeeded / failed / interrupted): any unreplied doom_loop prompt for
+          // this session was cancelled or abandoned and will never receive a reply.
+          deleteSessionRequests(sessionID)
           mutate(sessionID, DoomLoopDetector.tighten)
         }).pipe(
           Effect.catchCause((cause) =>
