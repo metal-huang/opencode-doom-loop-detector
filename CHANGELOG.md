@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.1] - 2027-01-01
+
+### Fixed
+
+- **Host-only runtime loading (drop `@opencode/schema` runtime import)**: Removed the runtime `@opencode/schema/tool` import from `src/index.ts` and dropped `@opencode/schema` from `peerDependencies` and build `--external` flags. `dist/index.js` now imports only the two modules injected by OpenCode's plugin runtime (`effect` and `@opencode/plugin`), constructing structurally identical `Tool.Error` failures locally via `Schema.TaggedError("Tool.Error", ...)` from host-provided `effect` so standalone, offline, and zero-`node_modules` local plugin directories load cleanly without `Cannot find package '@opencode/schema'`.
+- **Bounded tracking maps & CI/publish alignment**: Bounded pending inbox and permission request tracking maps, fixed comment drift, and upgraded CI/publish workflows to Node 24.
+
+### Changed
+
+- **Pre-publish AST runtime-import gate (`scripts/check-pack.mjs`)**: Verifies with the TypeScript AST parser that `dist/index.js` imports only host-provided runtime specifiers (`effect`, `@opencode/plugin`, excluding internal/GUI/runtime/JSON subpaths and dynamic non-literal `import`/`require`), recursively verifies `src/` has zero runtime `@opencode/schema` imports (preventing silent bundler inlining), and checks `peerDependencies` matches `["@opencode/plugin", "effect"]`.
+- **Real-host E2E (`scripts/e2e.ts`)**: Stages a clean zero-`node_modules` plugin directory (`package.json` + `dist/index.js` only) and adds Scenario 7 verifying `doom_loop` reject-with-feedback forwards both block copy and user feedback to the model with `metadata.doom_loop = "blocked"`.
+- **Docs & metadata**: Aligned `README.md`, `docs/README.zh-CN.md`, `docs/design.md`, `docs/e2e.md`, `AGENTS.md`, `llms.txt`, and `package.json` `homepage` with host-only peer dependencies and detector source facts.
+
 ## [0.4.0] - 2026-12-25
 
 ### Changed
