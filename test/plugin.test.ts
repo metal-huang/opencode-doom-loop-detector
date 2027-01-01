@@ -1588,6 +1588,7 @@ describe("doom loop plugin (standalone)", () => {
       expect(Exit.isFailure(exit)).toBe(true)
       const error = Option.getOrUndefined(Exit.findErrorOption(exit))
       expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(Tool.Error)
       expect((error as { _tag?: unknown })?._tag).toBe("Tool.Error")
       expect((error as { metadata?: unknown })?.metadata).toEqual({ doom_loop: "blocked" })
       const caught = await Effect.runPromise(

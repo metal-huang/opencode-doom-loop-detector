@@ -1,9 +1,12 @@
 import { expect, it } from "bun:test"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   validateBuiltBundleImports,
   validatePeerDependencies,
   validateSourceNoSchemaRuntimeImports,
+  validateSourceTreeNoSchemaRuntimeImports,
 } from "../scripts/check-pack.mjs"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
@@ -40,6 +43,8 @@ it("check-pack AST gate rejects disallowed bundle imports, dynamic imports, inte
   expect(() => validateBuiltBundleImports(validBundle + 'await import(`@opencode/schema/tool`);')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'const bad = "@opencode/schema/tool"; await import(bad);')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "effect/internal/foo";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "effect/package.json";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/package.json";')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/gui";')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/gui/main";')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/runtime";')).toThrow()
@@ -51,6 +56,16 @@ it("check-pack AST gate rejects disallowed bundle imports, dynamic imports, inte
   expect(() => validateSourceNoSchemaRuntimeImports('import { Tool } from "@opencode/schema/tool"\nexport type T = Tool.Error\n', "src/bad-missing-type.ts")).toThrow()
   expect(() => validateSourceNoSchemaRuntimeImports('import { Tool } from "@opencode/schema/tool"\nexport const x = Tool.Error\n', "src/bad.ts")).toThrow()
   expect(() => validateSourceNoSchemaRuntimeImports('export const x = (import.meta as any).require("@opencode/schema/tool")\n', "src/bad-meta-require.ts")).toThrow()
+
+  // Recursive source-tree scan catches nested subdirectories and .mts/.tsx files
+  const probeRoot = mkdtempSync(join(root, ".tmp-src-scan-"))
+  try {
+    mkdirSync(join(probeRoot, "nested"), { recursive: true })
+    writeFileSync(join(probeRoot, "nested", "bad.mts"), 'import { Tool } from "@opencode/schema/tool"\nexport const x = Tool.Error\n')
+    expect(() => validateSourceTreeNoSchemaRuntimeImports(probeRoot, "probe")).toThrow()
+  } finally {
+    rmSync(probeRoot, { recursive: true, force: true })
+  }
 
   // Exact peerDependencies set
   expect(() => validatePeerDependencies({ "@opencode/plugin": "^2.2.5", effect: "4.0.6" })).not.toThrow()

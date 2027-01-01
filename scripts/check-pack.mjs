@@ -16,13 +16,22 @@ export function isAllowedHostRuntimeSpecifier(specifier) {
   if (specifier === 'effect') return true;
   if (specifier.startsWith('effect/')) {
     const sub = specifier.slice('effect/'.length);
-    return sub.length > 0 && sub !== 'internal' && !sub.startsWith('internal/') && !sub.includes('/internal/');
+    return (
+      sub.length > 0 &&
+      sub !== 'package.json' &&
+      !sub.endsWith('.json') &&
+      sub !== 'internal' &&
+      !sub.startsWith('internal/') &&
+      !sub.includes('/internal/')
+    );
   }
   if (specifier === '@opencode/plugin') return true;
   if (specifier.startsWith('@opencode/plugin/')) {
     const sub = specifier.slice('@opencode/plugin/'.length);
     return (
       sub.length > 0 &&
+      sub !== 'package.json' &&
+      !sub.endsWith('.json') &&
       sub !== 'internal' &&
       !sub.startsWith('internal/') &&
       !sub.includes('/internal/') &&
@@ -121,6 +130,31 @@ export function validateSourceNoSchemaRuntimeImports(sourceCode, fileName) {
   );
 }
 
+const SOURCE_EXT_RE = /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/i;
+
+export function listSourceFilesRecursive(dir, relPrefix = '') {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listSourceFilesRecursive(full, rel));
+    } else if (entry.isFile() && SOURCE_EXT_RE.test(entry.name)) {
+      results.push({ full, rel });
+    }
+  }
+  return results;
+}
+
+export function validateSourceTreeNoSchemaRuntimeImports(srcDir, labelPrefix = 'src') {
+  const files = listSourceFilesRecursive(srcDir);
+  assert.ok(files.length > 0, `Expected at least one source file under ${srcDir}`);
+  for (const { full, rel } of files) {
+    validateSourceNoSchemaRuntimeImports(readFileSync(full, 'utf8'), `${labelPrefix}/${rel}`);
+  }
+  return files.map((f) => f.rel);
+}
+
 function main() {
 const root = process.cwd();
 const pkgPath = resolve(root, 'package.json');
@@ -159,10 +193,7 @@ const distPath = resolve(root, 'dist/index.js');
 assert.ok(existsSync(distPath), 'dist/index.js missing (run build first)');
 validateBuiltBundleImports(readFileSync(distPath, 'utf8'), 'dist/index.js');
 validatePeerDependencies(pkg.peerDependencies);
-const srcDir = resolve(root, 'src');
-for (const entry of readdirSync(srcDir).filter((name) => name.endsWith('.ts'))) {
-  validateSourceNoSchemaRuntimeImports(readFileSync(resolve(srcDir, entry), 'utf8'), `src/${entry}`);
-}
+validateSourceTreeNoSchemaRuntimeImports(resolve(root, 'src'), 'src');
 
 // 5. Create a real tarball in a temporary directory and inspect its exact entries via tar
 const packDirName = `.tmp-check-pack-${process.pid}`;
