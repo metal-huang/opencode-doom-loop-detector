@@ -40,12 +40,17 @@ it("check-pack AST gate rejects disallowed bundle imports, dynamic imports, inte
   expect(() => validateBuiltBundleImports(validBundle + 'await import(`@opencode/schema/tool`);')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'const bad = "@opencode/schema/tool"; await import(bad);')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "effect/internal/foo";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/gui";')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/gui/main";')).toThrow()
   expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/runtime";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import.meta.require("@opencode/schema/tool");')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import.meta["require"]("@opencode/schema/tool");')).toThrow()
 
-  // Source-level check prevents bun build from silently inlining @opencode/schema from devDependencies
+  // Source-level check (with verbatimModuleSyntax) prevents bun build from silently inlining @opencode/schema
   expect(() => validateSourceNoSchemaRuntimeImports('import type { Tool } from "@opencode/schema/tool"\nexport const x = 1\n', "src/ok.ts")).not.toThrow()
+  expect(() => validateSourceNoSchemaRuntimeImports('import { Tool } from "@opencode/schema/tool"\nexport type T = Tool.Error\n', "src/bad-missing-type.ts")).toThrow()
   expect(() => validateSourceNoSchemaRuntimeImports('import { Tool } from "@opencode/schema/tool"\nexport const x = Tool.Error\n', "src/bad.ts")).toThrow()
+  expect(() => validateSourceNoSchemaRuntimeImports('export const x = (import.meta as any).require("@opencode/schema/tool")\n', "src/bad-meta-require.ts")).toThrow()
 
   // Exact peerDependencies set
   expect(() => validatePeerDependencies({ "@opencode/plugin": "^2.2.5", effect: "4.0.6" })).not.toThrow()

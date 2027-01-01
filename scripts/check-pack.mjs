@@ -28,6 +28,7 @@ export function isAllowedHostRuntimeSpecifier(specifier) {
       !sub.includes('/internal/') &&
       !sub.startsWith('source.') &&
       !sub.startsWith('runtime') &&
+      sub !== 'gui' &&
       !sub.startsWith('gui/')
     );
   }
@@ -45,9 +46,15 @@ function collectRuntimeSpecifiersFromJsAst(code, fileName) {
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       specifiers.add(node.moduleSpecifier.text);
     } else if (ts.isCallExpression(node)) {
-      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
-      if (isDynamicImport || isRequire) {
+      const expr = node.expression;
+      const isDynamicImport = expr.kind === ts.SyntaxKind.ImportKeyword;
+      const isDirectRequire = ts.isIdentifier(expr) && expr.text === 'require';
+      const isMemberRequire =
+        (ts.isPropertyAccessExpression(expr) && expr.name.text === 'require') ||
+        (ts.isElementAccessExpression(expr) &&
+          (ts.isStringLiteral(expr.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(expr.argumentExpression)) &&
+          expr.argumentExpression.text === 'require');
+      if (isDynamicImport || isDirectRequire || isMemberRequire) {
         const arg = node.arguments[0];
         if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
           specifiers.add(arg.text);
@@ -97,6 +104,7 @@ export function validateSourceNoSchemaRuntimeImports(sourceCode, fileName) {
     compilerOptions: {
       module: ts.ModuleKind.ESNext,
       target: ts.ScriptTarget.ESNext,
+      verbatimModuleSyntax: true,
     },
   }).outputText;
   const { specifiers, dynamicViolations } = collectRuntimeSpecifiersFromJsAst(emitted, fileName);
