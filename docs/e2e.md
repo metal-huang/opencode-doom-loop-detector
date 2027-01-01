@@ -14,15 +14,16 @@ What `scripts/e2e.ts` does:
 
 1. Builds `dist/index.js` and creates two **separate sibling temp directories**:
    - `workspace/` — a clean git repo containing `README.md`, `alpha.txt`, and `beta.txt`.
-   - `runtime/` — holds `OPENCODE_DB` (`e2e.db`), `OPENCODE_CONFIG_DIR` (`opencode.jsonc` pointing `plugins` at the local repository directory so OpenCode loads `./dist/index.js` with its local `node_modules`), `OPENCODE_TEST_HOME`, and `XDG_*` directories. It never touches your global opencode npm cache.
+   - `runtime/` — holds `OPENCODE_DB` (`e2e.db`), a clean staged `plugin/` directory (containing only `package.json` and `dist/index.js` with zero `node_modules`, proving the bundle loads solely via host-provided `effect` and `@opencode/plugin`), `OPENCODE_CONFIG_DIR` (`opencode.jsonc` pointing `plugins` at that staged directory), `OPENCODE_TEST_HOME`, and `XDG_*` directories. It never touches your global opencode npm cache.
 2. Starts an in-process stub SSE model on an ephemeral port and spawns a real `opencode serve` process against `workspace/`.
-3. Drives 6 scenarios through the real HTTP API (`/api/session`, `/api/session/:id/prompt`, `/api/session/:id/permission`, `/api/experimental/session/:id/export`) and asserts:
+3. Drives 7 scenarios through the real HTTP API (`/api/session`, `/api/session/:id/prompt`, `/api/session/:id/permission`, `/api/experimental/session/:id/export`) and asserts:
    - **Signal A baseline**: 3rd identical `read` emits 1 synthetic A reminder; 7th emission raises a pending `doom_loop` permission ask with unsuffixed `read:<sigHash>`; original tool outputs are untouched.
    - **Signal C baseline**: 4th identical failing `read` emits 1 synthetic C reminder; 7th emission raises a pending `doom_loop` permission ask with `read:<sigHash>:c`; original tool errors are untouched.
    - **Signal C cross-3-segment window**: 3 failures in turn 1 + unmarked `type: "user"` prompt (simulating Auto-resume) + 2 failures in turn 2 (4th triggers synthetic C reminder) + 2nd `type: "user"` prompt + 2 emissions in turn 3 raises `read:<sigHash>:c`.
    - **Signal C eviction boundary**: 3 failures in turn 1 followed by 3 subsequent user messages evicts turn 1; 3 fresh failures in turn 4 produce 0 reminders and 0 permission asks.
    - **Signal D short-output cycle**: 6 alternating 1-line `glob` outputs across 6 distinct patterns emit 1 synthetic D reminder with 0 Signal A reminders and 0 permission asks.
    - **Signal C argument-validation failures**: 7 identical invalid `read({})` calls (missing required `path`) emit 1 synthetic C reminder on the 4th failure and raise `read:<sigHash>:c` on the 7th emission.
+   - **Signal A reject-with-feedback**: rejecting the 7th emission's `doom_loop` prompt with feedback verifies the plugin's locally constructed `Tool.Error` (`_tag: "Tool.Error"`, `metadata.doom_loop: "blocked"`) is caught cleanly by the real host without `@opencode/schema` at runtime and forwards both block copy and user feedback to the model.
 4. Verifies `opencode.log` contains no `failed to load plugin` entries, stops `opencode serve`, and deletes the temp directory (set `KEEP_E2E_TMP=1` to inspect it on failure).
 
 > **Important isolation rule**: Never place `OPENCODE_DB`, `OPENCODE_CONFIG_DIR`, or probe logs inside the E2E workspace directory. OpenCode snapshots workspace files on each step; WAL writes inside the workspace trigger `session.step.ended.files` on every step, calling `filesChanged()` and silently clearing Signal C.

@@ -40,8 +40,38 @@ assert.ok(
   'package.json must define bugs.url',
 );
 
-// 4. Built entrypoint must exist before packing
-assert.ok(existsSync(resolve(root, 'dist/index.js')), 'dist/index.js missing (run build first)');
+// 4. Built entrypoint must exist before packing and only import host-provided runtime packages
+const distPath = resolve(root, 'dist/index.js');
+assert.ok(existsSync(distPath), 'dist/index.js missing (run build first)');
+const distCode = readFileSync(distPath, 'utf8');
+const runtimeSpecifiers = new Set();
+for (const match of distCode.matchAll(/(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"\n;]*?\s+from\s+)?["']([^"']+)["']/gm)) {
+  runtimeSpecifiers.add(match[1]);
+}
+for (const match of distCode.matchAll(/\b(?:import|require)\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+  runtimeSpecifiers.add(match[1]);
+}
+const allowedHostPackages = (specifier) =>
+  specifier === 'effect' ||
+  specifier.startsWith('effect/') ||
+  specifier === '@opencode/plugin' ||
+  specifier.startsWith('@opencode/plugin/');
+assert.ok(
+  runtimeSpecifiers.size > 0,
+  'Expected dist/index.js to import host-provided runtime packages ("effect", "@opencode/plugin")',
+);
+const disallowedSpecifiers = [...runtimeSpecifiers].filter((s) => !allowedHostPackages(s));
+assert.deepEqual(
+  disallowedSpecifiers,
+  [],
+  `dist/index.js must only import host-provided runtime packages ("effect", "@opencode/plugin"); found: ${disallowedSpecifiers.join(', ')}`,
+);
+const disallowedPeers = Object.keys(pkg.peerDependencies ?? {}).filter((p) => !allowedHostPackages(p));
+assert.deepEqual(
+  disallowedPeers,
+  [],
+  `package.json peerDependencies must only list host-provided runtime packages ("effect", "@opencode/plugin"); found: ${disallowedPeers.join(', ')}`,
+);
 
 // 5. Create a real tarball in a temporary directory and inspect its exact entries via tar
 const packDirName = `.tmp-check-pack-${process.pid}`;

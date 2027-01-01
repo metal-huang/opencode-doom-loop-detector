@@ -1587,8 +1587,16 @@ describe("doom loop plugin (standalone)", () => {
       const exit = await guardAsk(h, "shell", input, "log_denied")
       expect(Exit.isFailure(exit)).toBe(true)
       const error = Option.getOrUndefined(Exit.findErrorOption(exit))
-      expect(error).toBeInstanceOf(Tool.Error)
-      expect(error instanceof Tool.Error ? error.metadata : undefined).toEqual({ doom_loop: "blocked" })
+      expect(error).toBeInstanceOf(Error)
+      expect((error as { _tag?: unknown })?._tag).toBe("Tool.Error")
+      expect((error as { metadata?: unknown })?.metadata).toEqual({ doom_loop: "blocked" })
+      const caught = await Effect.runPromise(
+        Effect.fail(error as Tool.Error).pipe(
+          Effect.catchTag("Tool.Error", (e) => Effect.succeed({ message: e.message, metadata: e.metadata })),
+        ),
+      )
+      expect(caught.metadata).toEqual({ doom_loop: "blocked" })
+      expect(caught.message).toContain("Permission denied: typed-secret-value")
       expect(levelOf(h, "doom loop permission not granted")).toBe("Warn")
       const fields = fieldsOf(h, "doom loop permission not granted")[0]
       expect(fields?.error).toBe("Tool.Error")

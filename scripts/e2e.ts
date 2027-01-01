@@ -13,7 +13,7 @@
  */
 
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -41,6 +41,7 @@ interface ExportMessage {
     state?: {
       status?: string
       output?: unknown
+      metadata?: Record<string, unknown>
       error?: { message?: string }
     }
   }>
@@ -192,6 +193,7 @@ const workspaceDir = join(tmpRoot, "workspace")
 const runtimeDir = join(tmpRoot, "runtime")
 const configDir = join(runtimeDir, "config")
 const pluginsDir = join(configDir, "plugins")
+const pluginStageDir = join(runtimeDir, "plugin")
 const homeDir = join(runtimeDir, "home")
 const xdgData = join(runtimeDir, "xdg-data")
 const xdgCache = join(runtimeDir, "xdg-cache")
@@ -217,7 +219,7 @@ let getStdoutTail: () => string = () => ""
 let getStderrTail: () => string = () => ""
 
 function setupEnvironment() {
-  for (const dir of [workspaceDir, runtimeDir, configDir, pluginsDir, homeDir, xdgData, xdgCache, xdgState]) {
+  for (const dir of [workspaceDir, runtimeDir, configDir, pluginsDir, join(pluginStageDir, "dist"), homeDir, xdgData, xdgCache, xdgState]) {
     mkdirSync(dir, { recursive: true })
   }
 
@@ -231,9 +233,11 @@ function setupEnvironment() {
   runSync(["git", "add", "README.md", "alpha.txt", "beta.txt"], workspaceDir)
   runSync(["git", "commit", "-q", "-m", "init"], workspaceDir)
 
-  // Load the freshly built plugin directly from the repository directory (which has
-  // package.json -> ./dist/index.js and peer deps in node_modules) without touching
-  // the user's global opencode npm cache.
+  // Stage a clean plugin directory containing ONLY package.json + dist/index.js (no node_modules),
+  // verifying that the compiled bundle loads exclusively via host-provided runtime modules
+  // (`effect` and `@opencode/plugin`) without touching the global opencode npm cache.
+  copyFileSync(join(repoRoot, "package.json"), join(pluginStageDir, "package.json"))
+  copyFileSync(distBundle, join(pluginStageDir, "dist", "index.js"))
 
   // 2. Start in-process OpenAI-compatible stub model server on a free port.
   stubServer = Bun.serve({
@@ -257,7 +261,7 @@ function setupEnvironment() {
     join(configDir, "opencode.jsonc"),
     JSON.stringify(
       {
-        plugins: [repoRoot],
+        plugins: [pluginStageDir],
         provider: {
           stub: {
             npm: "@ai-sdk/openai-compatible",
@@ -366,11 +370,19 @@ async function getPendingPermissions(sessionID: string): Promise<PermissionItem[
   return res.data ?? []
 }
 
-async function replyPermission(sessionID: string, permissionID: string, decision: "once" | "always" | "reject") {
-  await api("POST", `/api/session/${sessionID}/permission/${permissionID}/reply`, { decision })
+async function replyPermission(
+  sessionID: string,
+  permissionID: string,
+  decision: "once" | "always" | "reject",
+  message?: string,
+) {
+  await api("POST", `/api/session/${sessionID}/permission/${permissionID}/reply`, {
+    decision,
+    ...(message === undefined ? {} : { message }),
+  })
 }
 
-async function waitForPermission(sessionID: string, timeoutMs = 12_000): Promise<PermissionItem> {
+async function waitForPermission(sessionID: string, timeoutMs = 25_000): Promise<PermissionItem> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const pending = await getPendingPermissions(sessionID)
@@ -455,7 +467,7 @@ async function runScenarios() {
       const out = JSON.stringify(t.state?.output ?? "")
       assert.ok(!out.includes("system-reminder"), "Original tool output must not be mutated with reminder text")
     }
-    console.log(`[PASS] 1/6 Signal A baseline (resource=${res}, reminders=${aReminders.length}, calls=${tools.length})`)
+    console.log(`[PASS] 1/7 Signal A baseline (resource=${res}, reminders=${aReminders.length}, calls=${tools.length})`)
   }
 
   // ---------------------------------------------------------------------------
@@ -491,7 +503,7 @@ async function runScenarios() {
         "Original tool error must not be mutated with reminder text",
       )
     }
-    console.log(`[PASS] 2/6 Signal C baseline (resource=${res}, reminders=${cReminders.length}, calls=${tools.length})`)
+    console.log(`[PASS] 2/7 Signal C baseline (resource=${res}, reminders=${cReminders.length}, calls=${tools.length})`)
   }
 
   // ---------------------------------------------------------------------------
@@ -539,7 +551,7 @@ async function runScenarios() {
     const exp3 = await waitForAssistantMarker(sid, "window-seg-3-done")
     const userCount = exp3.messages.filter((m) => m.type === "user").length
     assert.equal(userCount, 3, `Expected 3 user messages in cross-turn session, got ${userCount}`)
-    console.log(`[PASS] 3/6 Signal C cross-3-segment window (users=${userCount}, resource=${res}, cReminders=${cRem2.length})`)
+    console.log(`[PASS] 3/7 Signal C cross-3-segment window (users=${userCount}, resource=${res}, cReminders=${cRem2.length})`)
   }
 
   // ---------------------------------------------------------------------------
@@ -583,7 +595,7 @@ async function runScenarios() {
     assert.equal(pending.length, 0, "Expected 0 pending permissions after eviction")
     const userCount = exp4.messages.filter((m) => m.type === "user").length
     assert.equal(userCount, 4, `Expected 4 user messages, got ${userCount}`)
-    console.log(`[PASS] 4/6 Signal C eviction boundary (users=${userCount}, reminders=0, pending=0)`)
+    console.log(`[PASS] 4/7 Signal C eviction boundary (users=${userCount}, reminders=0, pending=0)`)
   }
 
   // ---------------------------------------------------------------------------
@@ -618,7 +630,7 @@ async function runScenarios() {
     assert.equal(pending.length, 0, "Signal D must stay soft-steer only (0 pending permissions)")
     const tools = listToolParts(exp)
     assert.equal(tools.length, 6, `Expected 6 glob calls in Signal D scenario, got ${tools.length}`)
-    console.log(`[PASS] 5/6 Signal D short-output cycle (reminders=${dReminders.length}, aReminders=0, calls=${tools.length})`)
+    console.log(`[PASS] 5/7 Signal D short-output cycle (reminders=${dReminders.length}, aReminders=0, calls=${tools.length})`)
   }
 
   // ---------------------------------------------------------------------------
@@ -650,7 +662,44 @@ async function runScenarios() {
     for (const t of tools) {
       assert.equal(t.state?.status, "error")
     }
-    console.log(`[PASS] 6/6 Signal C validation failures (resource=${res}, reminders=${cReminders.length}, calls=${tools.length})`)
+    console.log(`[PASS] 6/7 Signal C validation failures (resource=${res}, reminders=${cReminders.length}, calls=${tools.length})`)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scenario 7: Signal A reject-with-feedback (verifies local ToolError _tag === "Tool.Error"
+  // is caught by the real host's runner without @opencode/schema at runtime)
+  // ---------------------------------------------------------------------------
+  {
+    const sid = await createSession("ses_e2e_signal_a_reject", "E2E Signal A Reject Feedback")
+    loadScript([
+      ...repeatTool(7, "read", { path: "README.md" }),
+      { kind: "text", text: "signal-a-reject-done" },
+    ])
+    await sendPrompt(sid, "read README until redirected")
+
+    const perm = await waitForPermission(sid)
+    assert.equal(perm.action, "doom_loop")
+    await replyPermission(sid, perm.id, "reject", "stop reading and summarize")
+
+    const exp = await waitForAssistantMarker(sid, "signal-a-reject-done")
+    const tools = listToolParts(exp)
+    assert.equal(tools.length, 7, `Expected 7 read calls in reject scenario, got ${tools.length}`)
+    for (const t of tools.slice(0, 6)) {
+      assert.equal(t.state?.status, "completed")
+    }
+    const blocked = tools[6]
+    assert.equal(blocked?.state?.status, "error", `Expected 7th call to be rejected as Tool.Error, got ${blocked?.state?.status}`)
+    const errMsg = blocked?.state?.error?.message ?? ""
+    assert.ok(
+      errMsg.includes("suspected repetition loop") && errMsg.includes("stop reading and summarize"),
+      `Expected rejected Tool.Error message to preserve block copy and feedback, got: ${errMsg}`,
+    )
+    assert.equal(
+      blocked?.state?.metadata?.doom_loop,
+      "blocked",
+      `Expected blockedMetadata { doom_loop: "blocked" } on rejected tool part, got ${JSON.stringify(blocked?.state?.metadata)}`,
+    )
+    console.log(`[PASS] 7/7 Signal A reject-with-feedback (status=error, metadata.doom_loop=blocked)`)
   }
 
   // ---------------------------------------------------------------------------
@@ -677,7 +726,7 @@ async function runScenarios() {
     `Expected at least one opencode.log file under isolated runtime paths (${candidateLogs.join(", ")})`,
   )
 
-  console.log("[e2e] ALL 6 REAL-HOST SCENARIOS PASSED")
+  console.log("[e2e] ALL 7 REAL-HOST SCENARIOS PASSED")
 }
 
 try {

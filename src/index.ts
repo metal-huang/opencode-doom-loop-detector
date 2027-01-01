@@ -3,8 +3,8 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionEvent } from "@opencode/schema/session-event"
 import type { Permission } from "@opencode/schema/permission"
 import type { Event } from "@opencode/schema/event"
-import { Cause, Effect, Exit, Option, Scope, Stream } from "effect"
-import { Tool } from "@opencode/schema/tool"
+import { Cause, Effect, Exit, Option, Schema, Scope, Stream } from "effect"
+import type { Tool } from "@opencode/schema/tool"
 import { DoomLoopDetector } from "./detector.js"
 import { DoomLoopFold } from "./fold.js"
 
@@ -95,8 +95,24 @@ const tagOf = (value: unknown): string | undefined =>
       : undefined
     : undefined
 
+// OpenCode's plugin runtime loader (`packages/plugin/src/runtime-modules.ts`) injects only
+// `effect` and `@opencode/plugin` — not `@opencode/schema`. Defining a structurally identical
+// `Tool.Error` tagged error from host-provided `effect` keeps `dist/index.js` free of
+// `@opencode/schema` runtime imports so standalone/offline/no-node_modules plugin directories
+// load cleanly while still matching the host's `Effect.catchTag("Tool.Error", ...)` handler.
+class ToolError extends Schema.TaggedError<ToolError>()("Tool.Error", {
+  message: Schema.String,
+  error: Schema.optional(Schema.Defect()),
+  metadata: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+}) {}
+
+const makeToolError = (fields: {
+  readonly message: string
+  readonly metadata?: Record<string, unknown>
+}): Tool.Error => new ToolError(fields) as unknown as Tool.Error
+
 const innerErrorOf = (value: unknown): unknown =>
-  typeof value === "object" && value !== null && (value instanceof Tool.Error || tagOf(value) === "Tool.Error") && "error" in value
+  typeof value === "object" && value !== null && tagOf(value) === "Tool.Error" && "error" in value
     ? (value as { error: unknown }).error
     : undefined
 
@@ -320,7 +336,7 @@ export function makePlugin(options?: {
           if (verdict.sticky) {
             yield* Effect.logWarning("sticky doom loop circuit blocked the call", fields)
             yield* ctx.session.interrupt({ sessionID: event.sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
-            return yield* new Tool.Error({ message: verdict.message, metadata: DoomLoopDetector.blockedMetadata })
+            return yield* makeToolError({ message: verdict.message, metadata: DoomLoopDetector.blockedMetadata })
           }
           // The breaker goes through doom_loop like every other signal: allow resets B and lets
           // the run continue; a denial makes the stop sticky and explains why it happened.
@@ -368,7 +384,7 @@ export function makePlugin(options?: {
             current.state.circuitBroken = true
             yield* ctx.session.interrupt({ sessionID: event.sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
           }
-          return yield* new Tool.Error({
+          return yield* makeToolError({
             message: `${verdict.message}\n\n${error?.message ?? "rejected"}`,
             metadata: DoomLoopDetector.blockedMetadata,
           })
@@ -418,7 +434,7 @@ export function makePlugin(options?: {
             }),
             Effect.mapError(
               (error) =>
-                new Tool.Error({
+                makeToolError({
                   message: `${verdict.message}\n\n${error.message}`,
                   metadata: DoomLoopDetector.blockedMetadata,
                 }),

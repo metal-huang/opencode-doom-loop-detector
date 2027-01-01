@@ -52,7 +52,7 @@ Signal A 与 Signal C 按**签名（工具 + 规范化入参）**独立累计而
 
 - **检测规则与边界**：为何刻意不对跨方言 shell `command` 做语法改写、文件附件的哈希归一方式，以及两条已知软提醒误报边界（A=3 的有意轮询、D=6 的双文件交替短回执编辑）。→ [Detection principle](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#detection-principle)
 - **权限规则与人工出口**：硬拦截统一走 `doom_loop` 权限询问；尊重更具体的 agent/session 规则与新版宿主自带的 `doom_loop: ask`；旧宿主上「始终允许」按项目与精确资源落盘到插件 KV（A/B/C/熔断彼此隔离）；带反馈拒绝（`CorrectedError`）直接纠偏模型而不粘性停机；真实用户消息重置当轮计数，同时跨用户轮次保留 B 的已见行记忆（执行结束收紧至最新 1,000 行、上限 1 万条按较老半量 FIFO 淘汰，压缩时清空）；Signal C 失败按跨 user 轮次的三段滑动窗口累计，同签名成功或工作区文件变更时清零。→ [Intervention & permissions](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#intervention)
-- **性能开销、内存上限与重启恢复**：进程内纯哈希计数、检测期零 I/O（短输出下亚毫秒级，开销随工具输出长度线性增长）；内存全有界（签名/未观测/失败三张映射各 4,096 条 LRU、1 万条 16 字符行哈希按半量 FIFO 淘汰且执行结束收紧至 1,000 条、64 会话 LRU）；重启后从持久会话历史折叠重建状态；无额外运行时依赖，宿主需满足 `peerDependencies` 版本约束（`@opencode/plugin@^2.2.5`、`@opencode/schema@^2.2.5`、`effect@4.0.6`）。→ [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
+- **性能开销、内存上限与重启恢复**：进程内纯哈希计数、检测期零 I/O（短输出下亚毫秒级，开销随工具输出长度线性增长）；内存全有界（签名/未观测/失败三张映射各 4,096 条 LRU、1 万条 16 字符行哈希按半量 FIFO 淘汰且执行结束收紧至 1,000 条、64 会话 LRU）；重启后从持久会话历史折叠重建状态；无额外运行时依赖，仅依赖宿主提供的 `peerDependencies`（`@opencode/plugin@^2.2.5`、`effect@4.0.6`）。→ [Cost and bounds](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#cost-and-bounds)
 - **结构化日志与脱敏**：通过宿主 Effect logger 记录小写结构化日志（`sessionID`、`tool`、`signal`、`sigHash`、`resource`）；绝不记录原始命令、URI、token、工具输出与用户反馈文本。→ [Logging](https://github.com/metal-huang/opencode-doom-loop-detector/blob/main/docs/design.md#logging)
 
 ## 14 个 Agent Harness 横向对比摘要
