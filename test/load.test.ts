@@ -1,5 +1,10 @@
 import { expect, it } from "bun:test"
 import { fileURLToPath } from "node:url"
+import {
+  validateBuiltBundleImports,
+  validatePeerDependencies,
+  validateSourceNoSchemaRuntimeImports,
+} from "../scripts/check-pack.mjs"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 
@@ -21,4 +26,30 @@ it("the built dist entrypoint exports the same plugin contract", async () => {
   expect(m.default).toBeDefined()
   expect(m.default?.id).toBe("opencode.doom.loop")
   expect(typeof m.default?.effect).toBe("function")
+})
+
+it("check-pack AST gate rejects disallowed bundle imports, dynamic imports, internal subpaths, schema source imports, and mismatched peers", () => {
+  const validBundle = 'import { define } from "@opencode/plugin/effect/plugin";\nimport { Effect } from "effect";\n'
+  expect(validateBuiltBundleImports(validBundle)).toEqual(["@opencode/plugin/effect/plugin", "effect"])
+
+  // Minified, multiline, re-export, template, second-arg, dynamic-expr, and excluded internal subpaths
+  expect(() => validateBuiltBundleImports(validBundle + 'import{Tool}from"@opencode/schema/tool";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import {\n  Tool\n} from "@opencode/schema/tool";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'export { Tool } from "@opencode/schema/tool";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'await import("@opencode/schema/tool", { with: {} });')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'await import(`@opencode/schema/tool`);')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'const bad = "@opencode/schema/tool"; await import(bad);')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "effect/internal/foo";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/gui/main";')).toThrow()
+  expect(() => validateBuiltBundleImports(validBundle + 'import "@opencode/plugin/runtime";')).toThrow()
+
+  // Source-level check prevents bun build from silently inlining @opencode/schema from devDependencies
+  expect(() => validateSourceNoSchemaRuntimeImports('import type { Tool } from "@opencode/schema/tool"\nexport const x = 1\n', "src/ok.ts")).not.toThrow()
+  expect(() => validateSourceNoSchemaRuntimeImports('import { Tool } from "@opencode/schema/tool"\nexport const x = Tool.Error\n', "src/bad.ts")).toThrow()
+
+  // Exact peerDependencies set
+  expect(() => validatePeerDependencies({ "@opencode/plugin": "^2.2.5", effect: "4.0.6" })).not.toThrow()
+  expect(() => validatePeerDependencies({})).toThrow()
+  expect(() => validatePeerDependencies({ effect: "4.0.6" })).toThrow()
+  expect(() => validatePeerDependencies({ "@opencode/plugin": "^2.2.5", "@opencode/schema": "^2.2.5", effect: "4.0.6" })).toThrow()
 })

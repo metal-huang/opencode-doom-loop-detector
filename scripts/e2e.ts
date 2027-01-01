@@ -42,7 +42,7 @@ interface ExportMessage {
       status?: string
       output?: unknown
       metadata?: Record<string, unknown>
-      error?: { message?: string }
+      error?: { type?: string; message?: string }
     }
   }>
 }
@@ -203,10 +203,12 @@ const dbPath = join(runtimeDir, "e2e.db")
 let activeScript: StubStep[] = []
 let scriptCursor = 0
 let stubRequests = 0
+let stubRequestBodies: string[] = []
 
 function loadScript(steps: StubStep[]) {
   activeScript = steps
   scriptCursor = 0
+  stubRequestBodies = []
 }
 
 let stubServer: ReturnType<typeof Bun.serve> | undefined
@@ -245,7 +247,8 @@ function setupEnvironment() {
     async fetch(req) {
       if (req.method !== "POST") return new Response("ok")
       stubRequests += 1
-      await req.text().catch(() => "")
+      const reqBody = await req.text().catch(() => "")
+      stubRequestBodies.push(reqBody)
       const step = activeScript[scriptCursor] ?? { kind: "text", text: "stub-exhausted" }
       if (scriptCursor < activeScript.length) scriptCursor += 1
       return new Response(formatSSE(step), {
@@ -679,6 +682,8 @@ async function runScenarios() {
 
     const perm = await waitForPermission(sid)
     assert.equal(perm.action, "doom_loop")
+    const res = perm.resources?.[0] ?? ""
+    assert.match(res, /^read:[0-9a-f]{16}$/, `Signal A reject expected unsuffixed read:<sigHash>, got ${res}`)
     await replyPermission(sid, perm.id, "reject", "stop reading and summarize")
 
     const exp = await waitForAssistantMarker(sid, "signal-a-reject-done")
@@ -694,12 +699,22 @@ async function runScenarios() {
       errMsg.includes("suspected repetition loop") && errMsg.includes("stop reading and summarize"),
       `Expected rejected Tool.Error message to preserve block copy and feedback, got: ${errMsg}`,
     )
+    const errType = blocked?.state?.error?.type
+    assert.ok(
+      errType === "unknown" || errType === "tool.execution",
+      `Expected rejected Tool.Error type to be "unknown" or "tool.execution", got ${String(errType)}`,
+    )
     assert.equal(
       blocked?.state?.metadata?.doom_loop,
       "blocked",
       `Expected blockedMetadata { doom_loop: "blocked" } on rejected tool part, got ${JSON.stringify(blocked?.state?.metadata)}`,
     )
-    console.log(`[PASS] 7/7 Signal A reject-with-feedback (status=error, metadata.doom_loop=blocked)`)
+    const finalModelReq = stubRequestBodies.at(-1) ?? ""
+    assert.ok(
+      finalModelReq.includes("suspected repetition loop") && finalModelReq.includes("stop reading and summarize"),
+      "Expected the next model request after rejection to carry both block copy and user feedback",
+    )
+    console.log(`[PASS] 7/7 Signal A reject-with-feedback (resource=${res}, error.type=${errType}, metadata.doom_loop=blocked, modelReceivedFeedback=true)`)
   }
 
   // ---------------------------------------------------------------------------
