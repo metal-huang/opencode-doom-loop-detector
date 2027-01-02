@@ -215,9 +215,8 @@ try {
 
   const tarballs = readdirSync(packDir).filter((name) => name.endsWith('.tgz'));
   assert.equal(tarballs.length, 1, `Expected 1 tarball in ${packDir}, found ${tarballs.length}`);
-  const tgzPath = resolve(packDir, tarballs[0]);
 
-  const tarList = execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' });
+  const tarList = execFileSync('tar', ['-tzf', tarballs[0]], { cwd: packDir, encoding: 'utf8' });
   files = tarList
     .split(/\r?\n/)
     .map((line) => line.trim().replace(/^package\//, ''))
