@@ -25,18 +25,23 @@ function defaultGitRunner(cwd, args) {
     });
     return { status: 0, stdout, stderr: '' };
   } catch (err) {
+    const hasNumericStatus = typeof err.status === 'number';
+    const rawStderr = typeof err.stderr === 'string' ? err.stderr : '';
     return {
-      status: typeof err.status === 'number' ? err.status : 1,
+      status: hasNumericStatus ? err.status : -1,
       stdout: typeof err.stdout === 'string' ? err.stdout : '',
-      stderr: typeof err.stderr === 'string' ? err.stderr : String(err.message),
+      stderr: hasNumericStatus
+        ? rawStderr
+        : (rawStderr.trim() ? rawStderr : String(err.message || err.code || err.signal || 'spawn failed')),
     };
   }
 }
 
 export function parseHooksPathOutput(res) {
-  if (res.status === 1) return { state: 'unset', scope: null, origin: null, value: null };
+  const stderrText = String(res.stderr ?? '').trim();
+  if (res.status === 1 && !stderrText) return { state: 'unset', scope: null, origin: null, value: null };
   if (res.status !== 0) {
-    return { state: 'error', scope: null, origin: null, value: null, error: res.stderr.trim() || `exit ${res.status}` };
+    return { state: 'error', scope: null, origin: null, value: null, error: stderrText || `exit ${res.status}` };
   }
   const line = res.stdout.replace(/\r?\n$/, '');
   const parts = line.split('\t');
@@ -123,8 +128,38 @@ export function runSelftest() {
     const passRes = checkHooksGuard({ cwd: sandbox, gitRunner: mockSet });
     assert.equal(passRes.ok, true, `expected pass: ${passRes.errors.join('; ')}`);
 
-    // Negative: unset core.hooksPath
-    assert.equal(checkHooksGuard({ cwd: sandbox, gitRunner: mockUnset }).ok, false);
+    // Negative: unset core.hooksPath (exit 1 with empty/undefined stderr)
+    const unsetRes = checkHooksGuard({ cwd: sandbox, gitRunner: mockUnset });
+    assert.equal(unsetRes.ok, false);
+    assert.match(unsetRes.errors[0], /core\.hooksPath is unset/i);
+    const unsetUndefStderr = checkHooksGuard({ cwd: sandbox, gitRunner: () => ({ status: 1, stdout: '', stderr: undefined }) });
+    assert.equal(unsetUndefStderr.ok, false);
+    assert.match(unsetUndefStderr.errors[0], /core\.hooksPath is unset/i);
+
+    // Negative: spawn EPERM / ENOENT / signal (non-numeric status -> -1) MUST report probe failed, NEVER unset
+    const epermRes = checkHooksGuard({
+      cwd: sandbox,
+      gitRunner: () => ({ status: -1, stdout: '', stderr: 'spawnSync git EPERM' }),
+    });
+    assert.equal(epermRes.ok, false);
+    assert.match(epermRes.errors[0], /probe failed: spawnSync git EPERM/i);
+    assert.doesNotMatch(epermRes.errors[0], /is unset/i);
+
+    const sigRes = checkHooksGuard({
+      cwd: sandbox,
+      gitRunner: () => ({ status: -1, stdout: '', stderr: 'SIGTERM' }),
+    });
+    assert.equal(sigRes.ok, false);
+    assert.match(sigRes.errors[0], /probe failed: SIGTERM/i);
+
+    // Negative: exit 1 WITH diagnostic stderr MUST report probe failed, NEVER unset
+    const exit1ErrRes = checkHooksGuard({
+      cwd: sandbox,
+      gitRunner: () => ({ status: 1, stdout: '', stderr: 'fatal: bad config line 1 in file .git/config' }),
+    });
+    assert.equal(exit1ErrRes.ok, false);
+    assert.match(exit1ErrRes.errors[0], /probe failed: fatal: bad config/i);
+    assert.doesNotMatch(exit1ErrRes.errors[0], /is unset/i);
 
     // Negative: empty string disabled via worktree config
     const emptyRes = checkHooksGuard({ cwd: sandbox, gitRunner: mockEmpty });
@@ -153,7 +188,7 @@ export function runSelftest() {
     assert.equal(missingRes.ok, false);
     assert.match(missingRes.errors[0], /missing required hook: pre-merge-commit/i);
 
-    console.log('[hooks_guard] selftest PASS (7 assertions)');
+    console.log('[hooks_guard] selftest PASS (11 assertions)');
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }

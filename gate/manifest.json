@@ -12,7 +12,7 @@
       "source": "fullstack-baseline-setup/templates/node/hooks_guard.mjs@v0.7.0",
       "version": "0.7.0",
       "tier": "required",
-      "sha256": "bd57dbb63ccc49fb9dc1b3f43f3788a06b07f7dcd4f7a2bf2bf70de393a6a647",
+      "sha256": "94957424ef9b1aecaaa0b89d813a707ab6f603b42c3b10aaacde3d777af489b4",
       "selftest_cmd": [
         "node",
         "gate/hooks_guard.mjs",
